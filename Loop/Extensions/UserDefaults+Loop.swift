@@ -17,6 +17,9 @@ extension UserDefaults {
         case loopNotRunningNotifications = "com.loopkit.Loop.loopNotRunningNotifications"
         case inFlightAutomaticDose = "com.loopkit.Loop.inFlightAutomaticDose"
         case favoriteFoods = "com.loopkit.Loop.favoriteFoods"
+        case automationHistory = "com.loopkit.Loop.automationHistory"
+        case showsActivityPresets = "com.loopkit.Loop.showsActivityPresets"
+        case sharesExerciseData = "com.loopkit.Loop.sharesExerciseData"
     }
 
     var legacyPumpManagerRawValue: PumpManager.RawValue? {
@@ -107,6 +110,43 @@ extension UserDefaults {
             } catch {
                 assertionFailure("Unable to encode stored favorite foods")
             }
+        }
+    }
+
+    var automationHistory: [AutomationHistoryEntry] {
+        get {
+            let decoder = JSONDecoder()
+            guard let data = object(forKey: Key.automationHistory.rawValue) as? Data else {
+                return []
+            }
+            return (try? decoder.decode([AutomationHistoryEntry].self, from: data)) ?? []
+        }
+        set {
+            do {
+                let encoder = JSONEncoder()
+                let data = try encoder.encode(newValue)
+                set(data, forKey: Key.automationHistory.rawValue)
+            } catch {
+                assertionFailure("Unable to encode automation history")
+            }
+        }
+    }
+
+    var showsActivityPresets: Bool {
+        get {
+            object(forKey: Key.showsActivityPresets.rawValue) as? Bool ?? true
+        }
+        set {
+            set(newValue, forKey: Key.showsActivityPresets.rawValue)
+        }
+    }
+
+    var sharesExerciseData: Bool {
+        get {
+            bool(forKey: Key.sharesExerciseData.rawValue)
+        }
+        set {
+            set(newValue, forKey: Key.sharesExerciseData.rawValue)
         }
     }
 }

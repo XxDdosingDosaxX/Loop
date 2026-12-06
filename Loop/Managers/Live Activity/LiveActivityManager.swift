@@ -25,7 +25,10 @@ class LiveActivityManager : LiveActivityManagerProxy {
     
     private let glucoseStore: GlucoseStoreProtocol
     private let doseStore: DoseStoreProtocol
-    private var loopSettings: LoopSettings
+    private var scheduleOverride: TemporaryScheduleOverride?
+    private var preMealOverride: TemporaryScheduleOverride?
+    private var glucoseTargetRangeSchedule: GlucoseRangeSchedule?
+    private var activeInsulin: InsulinValue?
     
     private var startDate: Date = Date.now
     private var settings: LiveActivitySettings = UserDefaults.standard.liveActivity ?? LiveActivitySettings()
@@ -50,7 +53,7 @@ class LiveActivityManager : LiveActivityManagerProxy {
         return dateFormatter
     }()
     
-    init?(glucoseStore: GlucoseStoreProtocol, doseStore: DoseStoreProtocol, loopSettings: LoopSettings) {
+    init?(glucoseStore: GlucoseStoreProtocol, doseStore: DoseStoreProtocol) {
         guard self.activityInfo.areActivitiesEnabled else {
             print("ERROR: Live Activities are not enabled...")
             return nil
@@ -58,7 +61,6 @@ class LiveActivityManager : LiveActivityManagerProxy {
         
         self.glucoseStore = glucoseStore
         self.doseStore = doseStore
-        self.loopSettings = loopSettings
         
         // Ensure settings exist
         if UserDefaults.standard.liveActivity == nil {
@@ -80,8 +82,16 @@ class LiveActivityManager : LiveActivityManagerProxy {
         }
     }
     
-    public func update(loopSettings: LoopSettings) {
-        self.loopSettings = loopSettings
+    public func update(
+        scheduleOverride: TemporaryScheduleOverride?,
+        preMealOverride: TemporaryScheduleOverride?,
+        glucoseTargetRangeSchedule: GlucoseRangeSchedule?,
+        activeInsulin: InsulinValue?
+    ) {
+        self.scheduleOverride = scheduleOverride
+        self.preMealOverride = preMealOverride
+        self.glucoseTargetRangeSchedule = glucoseTargetRangeSchedule
+        self.activeInsulin = activeInsulin
         update()
     }
     
@@ -92,12 +102,13 @@ class LiveActivityManager : LiveActivityManagerProxy {
                 await endActivity()
             }
             
-            guard let unit = await self.healthStore.cachedPreferredUnits(for: .bloodGlucose) else {
+            guard let hkUnit = await self.healthStore.cachedPreferredUnits(for: .bloodGlucose) else {
                 print("ERROR: No unit found...")
                 return
             }
+            let unit = LoopUnit(from: hkUnit)
             
-            let isMmol = unit == HKUnit.millimolesPerLiter
+            let isMmol = unit == LoopUnit.millimolesPerLiter
             await self.endUnknownActivities()
 
             let statusContext = UserDefaults.appGroup?.statusExtensionContext
@@ -118,7 +129,7 @@ class LiveActivityManager : LiveActivityManagerProxy {
                 delta = "\(deltaValue < 0 ? "-" : "+")\(glucoseFormatter.string(from: abs(deltaValue)) ?? "??")"
             }
             
-            let bottomRow = await self.getBottomRow(
+            let bottomRow = self.getBottomRow(
                 currentGlucose: current,
                 delta: delta,
                 statusContext: statusContext,
@@ -142,7 +153,7 @@ class LiveActivityManager : LiveActivityManagerProxy {
             }
             
             var presetContext: Preset? = nil
-            if let override = self.loopSettings.preMealOverride ?? self.loopSettings.scheduleOverride, let start = glucoseSamples.first?.startDate {
+            if let override = self.preMealOverride ?? self.scheduleOverride, let start = glucoseSamples.first?.startDate {
                 let presetStart = max(override.startDate, start)
                 let presetEnd = override.duration.isInfinite ? endDateChart : min(override.actualEndDate, endDateChart)
                 // Only create a preset if it overlaps the chart window. If the override ended
@@ -150,8 +161,10 @@ class LiveActivityManager : LiveActivityManagerProxy {
                 // presetEnd < presetStart and drawing a RectangleMark with those backwards dates
                 // forces SwiftUI Charts to expand the x-axis far into the past.
                 if presetStart <= presetEnd {
+                    let (title, iconSymbol) = override.liveActivityTitleAndSymbol()
                     presetContext = Preset(
-                        title: override.getTitle(),
+                        title: title,
+                        iconSystemSymbolName: iconSymbol,
                         startDate: presetStart,
                         endDate: presetEnd,
                         minValue: override.settings.targetRange?.lowerBound.doubleValue(for: unit) ?? 0,
@@ -161,7 +174,7 @@ class LiveActivityManager : LiveActivityManagerProxy {
             }
             
             var glucoseRanges: [GlucoseRangeValue] = []
-            if let glucoseRangeSchedule = self.loopSettings.glucoseTargetRangeSchedule, let start = glucoseSamples.first?.startDate {
+            if let glucoseRangeSchedule = self.glucoseTargetRangeSchedule, let start = glucoseSamples.first?.startDate {
                 glucoseRanges = getGlucoseRanges(
                     glucoseRangeSchedule: glucoseRangeSchedule,
                     presetContext: presetContext,
@@ -171,10 +184,11 @@ class LiveActivityManager : LiveActivityManagerProxy {
                 )
             }
             
-            let yAxisPoints = glucoseSamples.map{ item in item.quantity.doubleValue(for: unit) } + predicatedGlucose
+            let chartSamples = Self.thinned(glucoseSamples)
+            let yAxisPoints = chartSamples.map{ item in item.quantity.doubleValue(for: unit) } + predicatedGlucose
             let chartYAxis = ChartAxisGenerator.getYAxis(
                 points: yAxisPoints,
-                isMmol: unit == HKUnit.millimolesPerLiter
+                isMmol: unit == LoopUnit.millimolesPerLiter
             )
 
             let state = GlucoseActivityAttributes.ContentState(
@@ -190,9 +204,8 @@ class LiveActivityManager : LiveActivityManagerProxy {
                 isCloseLoop: statusContext?.isClosedLoop ?? false,
                 lastCompleted: statusContext?.lastLoopCompleted,
                 bottomRow: bottomRow,
-                // In order to prevent maxSize errors, only allow the last 100 samples to be sent
-                // Will most likely not be an issue, might be an issue for debugging/CGM simulator with 5sec interval
-                glucoseSamples: glucoseSamples.suffix(100).map { item in
+                // ActivityKit silently drops updates over 4 KB
+                glucoseSamples: chartSamples.suffix(100).map { item in
                     return GlucoseSampleAttributes(x: item.startDate, y: item.quantity.doubleValue(for: unit))
                 },
                 predicatedGlucose: predicatedGlucose,
@@ -308,47 +321,41 @@ class LiveActivityManager : LiveActivityManagerProxy {
         }
     }
     
-    private func getInsulinOnBoard() async -> String {
-        // NOTE: Do NOT bridge async→sync with DispatchGroup.wait(.distantFuture) here.
-        // update() runs on a Swift Concurrency cooperative-pool thread; blocking that
-        // thread starves the (core-count-sized) pool and can deadlock the whole
-        // concurrency runtime under repeated Live Activity updates. Suspend instead.
-        return await withCheckedContinuation { continuation in
-            self.doseStore.insulinOnBoard(at: Date.now) { result in
-                switch (result) {
-                case .failure:
-                    continuation.resume(returning: "??")
-                case .success(let iobValue):
-                    continuation.resume(returning: self.iobFormatter.string(from: iobValue.value) ?? "??")
-                }
-            }
-        }
+    private func getInsulinOnBoard() -> String {
+        guard let iob = activeInsulin?.value else { return "??" }
+        return iobFormatter.string(from: iob) ?? "??"
     }
-
-    private func getGlucoseSample(unit: HKUnit) async -> [StoredGlucoseSample] {
+    
+    private func getGlucoseSample(unit: LoopUnit) async -> [StoredGlucoseSample] {
         // When in spacious mode, we want to show the predictive line
         // In compact mode, we only want to show the history
         let timeInterval: TimeInterval = self.settings.addPredictiveLine ? .hours(-2) : .hours(-6)
 
-        // NOTE: See getInsulinOnBoard() — never block the cooperative pool with a
-        // DispatchGroup.wait here; suspend the async task instead.
-        return await withCheckedContinuation { continuation in
-            self.glucoseStore.getGlucoseSamples(
-                start: adjustedChartStart(Date.now.addingTimeInterval(timeInterval)),
-                end: Date.now
-            ) { result in
-                switch (result) {
-                case .failure:
-                    continuation.resume(returning: [])
-                case .success(let data):
-                    continuation.resume(returning: data)
-                }
-            }
-        }
+        // NOTE: Do NOT bridge async→sync with DispatchGroup.wait(.distantFuture) here.
+        // update() runs on a Swift Concurrency cooperative-pool thread; blocking that
+        // thread starves the (core-count-sized) pool and can deadlock the whole
+        // concurrency runtime under repeated Live Activity updates (Loop stops looping).
+        // Suspend on the already-async store call instead. (LoopKit/Loop#2465)
+        return (try? await self.glucoseStore.getGlucoseSamples(
+            start: adjustedChartStart(Date.now.addingTimeInterval(timeInterval)),
+            end: Date.now
+        )) ?? []
     }
     
     // If the chart start falls past the half-hour mark (HH:31–HH:59), pull it back to HH:30
     // so that the nearest hour label is never truncated at the left edge.
+    /// At most one sample per ~5 minutes, keeping the latest, so one-minute CGMs fit the update size limit.
+    static func thinned(_ samples: [StoredGlucoseSample], minimumSpacing: TimeInterval = .minutes(4.5)) -> [StoredGlucoseSample] {
+        var kept: [StoredGlucoseSample] = []
+        for sample in samples.reversed() {
+            if let last = kept.last, last.startDate.timeIntervalSince(sample.startDate) < minimumSpacing {
+                continue
+            }
+            kept.append(sample)
+        }
+        return kept.reversed()
+    }
+
     private func adjustedChartStart(_ date: Date) -> Date {
         let calendar = Calendar.current
         let minute = calendar.component(.minute, from: date)
@@ -367,7 +374,7 @@ class LiveActivityManager : LiveActivityManagerProxy {
         return startOfHour.addingTimeInterval(.minutes(30))
     }
 
-    private func getGlucoseRanges(glucoseRangeSchedule: GlucoseRangeSchedule, presetContext: Preset?, start: Date, end: Date, unit: HKUnit) -> [GlucoseRangeValue] {
+    private func getGlucoseRanges(glucoseRangeSchedule: GlucoseRangeSchedule, presetContext: Preset?, start: Date, end: Date, unit: LoopUnit) -> [GlucoseRangeValue] {
         var glucoseRanges: [GlucoseRangeValue] = []
         for item in glucoseRangeSchedule.quantityBetween(start: start, end: end) {
             let minValue = item.value.lowerBound.doubleValue(for: unit)
@@ -480,45 +487,43 @@ class LiveActivityManager : LiveActivityManagerProxy {
         return glucoseRanges
     }
     
-    private func getBottomRow(currentGlucose: Double, delta: String, statusContext: StatusExtensionContext?, glucoseFormatter: NumberFormatter) async -> [BottomRowItem] {
-        var items: [BottomRowItem] = []
-        for type in self.settings.bottomRowConfiguration {
+    private func getBottomRow(currentGlucose: Double, delta: String, statusContext: StatusExtensionContext?, glucoseFormatter: NumberFormatter) -> [BottomRowItem] {
+        return self.settings.bottomRowConfiguration.map { type in
             switch(type) {
             case .iob:
-                items.append(BottomRowItem.generic(label: type.name(), value: await getInsulinOnBoard(), unit: "U"))
-
+                return BottomRowItem.generic(label: type.name(), value: getInsulinOnBoard(), unit: "U")
+                
             case .cob:
                 var cob: String = "0"
                 if let cobValue = statusContext?.carbsOnBoard {
                     cob = self.cobFormatter.string(from: cobValue) ?? "??"
                 }
-                items.append(BottomRowItem.generic(label: type.name(), value: cob, unit: "g"))
-
+                return BottomRowItem.generic(label: type.name(), value: cob, unit: "g")
+                
             case .basal:
                 guard let netBasalContext = statusContext?.netBasal else {
-                    items.append(BottomRowItem.basal(rate: 0, percentage: 0))
-                    continue
+                    return BottomRowItem.basal(rate: 0, percentage: 0)
                 }
-                items.append(BottomRowItem.basal(rate: netBasalContext.rate, percentage: netBasalContext.percentage))
 
+                return BottomRowItem.basal(rate: netBasalContext.rate, percentage: netBasalContext.percentage)
+                
             case .currentBg:
-                items.append(BottomRowItem.currentBg(label: type.name(), value: "\(glucoseFormatter.string(from: currentGlucose) ?? "??")", trend: statusContext?.glucoseDisplay?.trendType))
-
+                return BottomRowItem.currentBg(label: type.name(), value: "\(glucoseFormatter.string(from: currentGlucose) ?? "??")", trend: statusContext?.glucoseDisplay?.trendType)
+                
             case .eventualBg:
                 guard let eventual = statusContext?.predictedGlucose?.values.last else {
-                    items.append(BottomRowItem.generic(label: type.name(), value: "??", unit: ""))
-                    continue
+                    return BottomRowItem.generic(label: type.name(), value: "??", unit: "")
                 }
-                items.append(BottomRowItem.generic(label: type.name(), value: glucoseFormatter.string(from: eventual) ?? "??", unit: ""))
-
+                
+                return BottomRowItem.generic(label: type.name(), value: glucoseFormatter.string(from: eventual) ?? "??", unit: "")
+                
             case .deltaBg:
-                items.append(BottomRowItem.generic(label: type.name(), value: delta, unit: ""))
-
+                return BottomRowItem.generic(label: type.name(), value: delta, unit: "")
+                
             case .updatedAt:
-                items.append(BottomRowItem.generic(label: type.name(), value: timeFormatter.string(from: Date.now), unit: ""))
+                return BottomRowItem.generic(label: type.name(), value: timeFormatter.string(from: Date.now), unit: "")
             }
-        }
-        return items
+       }
     }
     
     private func initEmptyActivity(settings: LiveActivitySettings) {
@@ -563,16 +568,33 @@ class LiveActivityManager : LiveActivityManagerProxy {
 }
 
 extension TemporaryScheduleOverride {
-    func getTitle() -> String {
-        switch (self.context) {
+    /// Returns the Live Activity preset display: a plain-text title (with emoji folded in)
+    /// and, when the preset uses an SF Symbol, the symbol name to render via Image(systemName:).
+    func liveActivityTitleAndSymbol() -> (title: String, systemSymbolName: String?) {
+        switch context {
         case .preset(let preset):
-            return "\(preset.symbol) \(preset.name)"
+            return Self.titleAndSymbol(for: preset)
+        case .activity(let activity):
+            return Self.titleAndSymbol(for: activity.preset)
         case .custom:
-            return NSLocalizedString("Custom preset", comment: "The title of the cell indicating a generic custom preset is enabled")
+            return (NSLocalizedString("Custom preset", comment: "The title of the cell indicating a generic custom preset is enabled"), nil)
         case .preMeal:
-            return NSLocalizedString(" Pre-meal Preset", comment: "Status row title for premeal override enabled (leading space is to separate from symbol)")
-        case .legacyWorkout:
-            return ""
+            return (NSLocalizedString("Pre-meal Preset", comment: "Status row title for premeal override enabled"), "fork.knife")
+        }
+    }
+
+    private static func titleAndSymbol(for preset: TemporaryPreset) -> (title: String, systemSymbolName: String?) {
+        guard let symbol = preset.symbol else {
+            return (preset.name, nil)
+        }
+        switch symbol.symbolType {
+        case .emoji:
+            return ("\(symbol.value) \(preset.name)", nil)
+        case .systemImage:
+            return (preset.name, symbol.value)
+        case .image:
+            // Asset-image symbols can't be loaded from the widget bundle; render name only.
+            return (preset.name, nil)
         }
     }
 }

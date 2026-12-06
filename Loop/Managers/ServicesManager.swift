@@ -12,6 +12,7 @@ import LoopKitUI
 import LoopCore
 import Combine
 
+@MainActor
 class ServicesManager {
 
     private let pluginManager: PluginManager
@@ -28,6 +29,7 @@ class ServicesManager {
     
     weak var servicesManagerDelegate: ServicesManagerDelegate?
     weak var servicesManagerDosingDelegate: ServicesManagerDosingDelegate?
+    weak var supportManager: SupportManager?
     
     private var services = [Service]()
 
@@ -86,7 +88,7 @@ class ServicesManager {
             return .failure(UnknownServiceIdentifierError())
         }
 
-        let result = serviceUIType.setupViewController(colorPalette: .default, pluginHost: self)
+        let result = serviceUIType.setupViewController(colorPalette: .default, pluginHost: self, allowDebugFeatures: FeatureFlags.allowDebugFeatures)
         if case .createdAndOnboarded(let serviceUI) = result {
             serviceOnboarding(didCreateService: serviceUI)
             serviceOnboarding(didOnboardService: serviceUI)
@@ -121,6 +123,10 @@ class ServicesManager {
         return servicesLock.withLock { services }
     }
 
+    public func getServices() -> [Service] {
+        return servicesLock.withLock { services }
+    }
+
     public func addActiveService(_ service: Service) {
         servicesLock.withLock {
             service.serviceDelegate = self
@@ -137,6 +143,9 @@ class ServicesManager {
             if let remoteDataService = service as? RemoteDataService {
                 remoteDataServicesManager.addService(remoteDataService)
             }
+            if let provider = service as? SupportProviding {
+                supportManager?.addSupport(provider.createSupport())
+            }
 
             saveState()
         }
@@ -144,6 +153,9 @@ class ServicesManager {
 
     public func removeActiveService(_ service: Service) {
         servicesLock.withLock {
+            if let provider = service as? SupportProviding {
+                supportManager?.removeSupport(provider.createSupport())
+            }
             if let remoteDataService = service as? RemoteDataService {
                 remoteDataServicesManager.removeService(remoteDataService)
             }
@@ -213,10 +225,10 @@ class ServicesManager {
     
     private func beginBackgroundTask(name: String) async -> UIBackgroundTaskIdentifier? {
         var backgroundTask: UIBackgroundTaskIdentifier?
-        backgroundTask = await UIApplication.shared.beginBackgroundTask(withName: name) {
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: name) {
             guard let backgroundTask = backgroundTask else {return}
             Task {
-                await UIApplication.shared.endBackgroundTask(backgroundTask)
+                UIApplication.shared.endBackgroundTask(backgroundTask)
             }
             
             self.log.error("Background Task Expired: %{public}@", name)
@@ -227,12 +239,12 @@ class ServicesManager {
     
     private func endBackgroundTask(_ backgroundTask: UIBackgroundTaskIdentifier?) async {
         guard let backgroundTask else {return}
-        await UIApplication.shared.endBackgroundTask(backgroundTask)
+        UIApplication.shared.endBackgroundTask(backgroundTask)
     }
 }
 
 public protocol ServicesManagerDosingDelegate: AnyObject {
-    func deliverBolus(amountInUnits: Double) async throws
+    func deliverBolus(amountInUnits: Double, decisionId: UUID?, request: DoseMetadata.RemoteRequest?) async throws
 }
 
 public protocol ServicesManagerDelegate: AnyObject {
@@ -254,25 +266,20 @@ extension ServicesManager: StatefulPluggableDelegate {
     }
 }
 
+// MARK: - PluginHost
+extension ServicesManager: PluginHost {
+    nonisolated var hostIdentifier: String {
+        return Bundle.main.hostIdentifier
+    }
+
+    nonisolated var hostVersion: String {
+        return Bundle.main.hostVersion
+    }
+}
+
 // MARK: - ServiceDelegate
 
 extension ServicesManager: ServiceDelegate {
-    var hostIdentifier: String {
-        return "com.loopkit.Loop"
-    }
-
-    var hostVersion: String {
-        var semanticVersion = Bundle.main.shortVersionString
-
-        while semanticVersion.split(separator: ".").count < 3 {
-            semanticVersion += ".0"
-        }
-
-        semanticVersion += "+\(Bundle.main.version)"
-
-        return semanticVersion
-    }
-    
     func enactRemoteOverride(name: String, durationTime: TimeInterval?, remoteAddress: String) async throws {
         
         var duration: TemporaryScheduleOverride.Duration? = nil
@@ -294,7 +301,7 @@ extension ServicesManager: ServiceDelegate {
         }
         
         try await servicesManagerDelegate?.enactOverride(name: name, duration: duration, remoteAddress: remoteAddress)
-        await remoteDataServicesManager.triggerUpload(for: .overrides)
+        await remoteDataServicesManager.performUpload(for: .overrides)
     }
     
     enum OverrideActionError: LocalizedError {
@@ -314,22 +321,26 @@ extension ServicesManager: ServiceDelegate {
     
     func cancelRemoteOverride() async throws {
         try await servicesManagerDelegate?.cancelCurrentOverride()
-        await remoteDataServicesManager.triggerUpload(for: .overrides)
+        await remoteDataServicesManager.performUpload(for: .overrides)
     }
     
     func deliverRemoteCarbs(amountInGrams: Double, absorptionTime: TimeInterval?, foodType: String?, startDate: Date?) async throws {
         do {
             try await servicesManagerDelegate?.deliverCarbs(amountInGrams: amountInGrams, absorptionTime: absorptionTime, foodType: foodType, startDate: startDate)
-            await NotificationManager.sendRemoteCarbEntryNotification(amountInGrams: amountInGrams)
-            await remoteDataServicesManager.triggerUpload(for: .carb)
-            analyticsServicesManager.didAddCarbs(source: "Remote", amount: amountInGrams)
+            NotificationManager.sendRemoteCarbEntryNotification(amountInGrams: amountInGrams)
+            await remoteDataServicesManager.performUpload(for: .carb)
+            analyticsServicesManager.didAddCarbs(source: "Remote")
         } catch {
-            await NotificationManager.sendRemoteCarbEntryFailureNotification(for: error, amountInGrams: amountInGrams)
+            NotificationManager.sendRemoteCarbEntryFailureNotification(for: error, amountInGrams: amountInGrams)
             throw error
         }
     }
     
-    func deliverRemoteBolus(amountInUnits: Double) async throws {
+    func deliverRemoteBolus(amountInUnits: Double, decisionId: UUID?) async throws {
+        try await deliverRemoteBolus(amountInUnits: amountInUnits, decisionId: decisionId, request: nil)
+    }
+
+    func deliverRemoteBolus(amountInUnits: Double, decisionId: UUID?, request: DoseMetadata.RemoteRequest?) async throws {
         do {
             
             guard amountInUnits > 0 else {
@@ -344,12 +355,12 @@ extension ServicesManager: ServiceDelegate {
                 throw BolusActionError.exceedsMaxBolus
             }
             
-            try await servicesManagerDosingDelegate?.deliverBolus(amountInUnits: amountInUnits)
-            await NotificationManager.sendRemoteBolusNotification(amount: amountInUnits)
-            await remoteDataServicesManager.triggerUpload(for: .dose)
-            analyticsServicesManager.didBolus(source: "Remote", units: amountInUnits)
+            try await servicesManagerDosingDelegate?.deliverBolus(amountInUnits: amountInUnits, decisionId: decisionId, request: request)
+            NotificationManager.sendRemoteBolusNotification(amount: amountInUnits)
+            await remoteDataServicesManager.performUpload(for: .dose)
+            analyticsServicesManager.didBolus(source: "Remote")
         } catch {
-            await NotificationManager.sendRemoteBolusFailureNotification(for: error, amountInUnits: amountInUnits)
+            NotificationManager.sendRemoteBolusFailureNotification(for: error, amountInUnits: amountInUnits)
             throw error
         }
     }
@@ -374,14 +385,16 @@ extension ServicesManager: ServiceDelegate {
 }
 
 extension ServicesManager: AlertIssuer {
-    func issueAlert(_ alert: Alert) {
-        alertManager.issueAlert(alert)
+    func issueAlert(_ alert: Alert) async {
+        await alertManager.issueAlert(alert)
     }
 
-    func retractAlert(identifier: Alert.Identifier) {
-        alertManager.retractAlert(identifier: identifier)
+    func retractAlert(identifier: Alert.Identifier) async {
+        await alertManager.retractAlert(identifier: identifier)
     }
 }
+
+extension ServicesManager: ActiveServicesProvider { }
 
 // MARK: - ServiceOnboardingDelegate
 
@@ -398,7 +411,17 @@ extension ServicesManager: ServiceOnboardingDelegate {
 }
 
 extension ServicesManager {
-    var availableSupports: [SupportUI] { activeServices.compactMap { $0 as? SupportUI } }
+    var availableSupports: [SupportUI] {
+        activeServices.compactMap { ($0 as? SupportUI) ?? ($0 as? SupportProviding)?.createSupport() }
+    }
+
+    func generateDiagnosticReport() -> String {
+        var report = ["## ServicesManager"]
+        for service in activeServices {
+            report += ["", String(reflecting: service)]
+        }
+        return report.joined(separator: "\n")
+    }
 }
 
 // Service extension for rawValue

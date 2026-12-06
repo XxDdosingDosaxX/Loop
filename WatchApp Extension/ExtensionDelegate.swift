@@ -14,23 +14,39 @@ import os
 import os.log
 import UserNotifications
 import LoopKit
+import LoopCore
+import ClockKit
 import WidgetKit
+import Security
 
-
-final class ExtensionDelegate: NSObject, WKExtensionDelegate {
-    private(set) lazy var loopManager = LoopDataManager()
+class ExtensionDelegate: NSObject, WKApplicationDelegate {
 
     private let log = OSLog(category: "ExtensionDelegate")
 
     private var observers: [NSKeyValueObservation] = []
     private var notifications: [NSObjectProtocol] = []
 
+    // WKApplication.shared().delegate is nil under the SwiftUI app lifecycle.
+    private static var instance: ExtensionDelegate!
+
     static func shared() -> ExtensionDelegate {
-        return WKExtension.shared().extensionDelegate
+        return instance
+    }
+
+    let loopManager = LoopDataManager.shared
+
+    let usageRecorder = WatchUsageRecorder { summary in
+        guard WCSession.default.activationState == .activated else {
+            return false
+        }
+        WCSession.default.transferUserInfo(WatchUsageSummaryUserInfo(summary: summary).rawValue)
+        return true
     }
 
     override init() {
         super.init()
+
+        Self.instance = self
 
         let session = WCSession.default
         session.delegate = self
@@ -40,6 +56,9 @@ final class ExtensionDelegate: NSObject, WKExtensionDelegate {
         // and that KVO is the "recommended" way to deal with it.
         observers.append(session.observe(\WCSession.activationState) { [weak self] (session, change) in
             self?.log.default("WCSession.applicationState did change to %d", session.activationState.rawValue)
+
+            self?.log.default("WCSession.applicationState did change rootInterfaceController = %{public}@", String(describing: WKApplication.shared().rootInterfaceController))
+            self?.log.default("WCSession.applicationState did change visibleInterfaceController = %{public}@", String(describing: WKApplication.shared().visibleInterfaceController))
 
             DispatchQueue.main.async {
                 self?.completePendingConnectivityTasksIfNeeded()
@@ -60,6 +79,9 @@ final class ExtensionDelegate: NSObject, WKExtensionDelegate {
             }
         })
 
+        // At launch, so a relaunch for the CGM's Bluetooth link finds its central.
+        _ = WatchCGMHost.shared
+
         session.activate()
     }
 
@@ -74,72 +96,67 @@ final class ExtensionDelegate: NSObject, WKExtensionDelegate {
         if #available(watchOSApplicationExtension 5.0, *) {
             INRelevantShortcutStore.default.registerShortcuts()
         }
-        // Kickstart the background-refresh chain for widget updates
-        scheduleBackgroundRefresh()
+        // Start the fallback refresh chain that keeps the WidgetKit glucose widget current
+        // when the watch isn't reading the CGM directly.
+        scheduleWidgetBackgroundRefresh()
     }
 
     func applicationDidBecomeActive() {
+        usageRecorder.didBecomeActive()
+
         if WCSession.default.activationState != .activated {
             WCSession.default.activate()
         }
 
-        // Write current context and reload WidgetKit timelines when app becomes active
-        // (e.g. user taps complication to open app, then returns to watch face)
-        writeGlucoseToSharedDefaults()
-        if #available(watchOSApplicationExtension 9.0, *) {
-            WidgetCenter.shared.reloadAllTimelines()
-        }
+        // Catch up when the app comes to the foreground (e.g. tapping a stale
+        // complication). Otherwise glucose is only fetched during background
+        // refresh tasks, so opening the app could show just the current point
+        // and forecast with no history. Pull the latest context and backfill any
+        // glucose we're missing.
+        loopManager.requestContextUpdate()
+        loopManager.requestGlucoseBackfillIfNecessary()
 
-        // Keep the background-refresh chain alive so the widget stays current
-        scheduleBackgroundRefresh()
-
-        NotificationCenter.default.post(name: type(of: self).didBecomeActiveNotification, object: self)
+        updateGlucoseWidget(force: true)
+        scheduleWidgetBackgroundRefresh()
     }
 
     func applicationWillResignActive() {
-        UserDefaults.standard.startOnChartPage = (WKExtension.shared().visibleInterfaceController as? ChartHUDController) != nil
-
-        NotificationCenter.default.post(name: type(of: self).willResignActiveNotification, object: self)
+        usageRecorder.willResignActive()
     }
 
-    // Presumably the main thread?
+    func handleUserActivity(_ userInfo: [AnyHashable: Any]?) {
+        if userInfo?[CLKLaunchedTimelineEntryDateKey] != nil {
+            usageRecorder.didLaunchFromComplication()
+        }
+    }
+
     func handle(_ backgroundTasks: Set<WKRefreshBackgroundTask>) {
+        // watchOS can deliver a Bluetooth wake on CoreBluetooth's queue; everything below is main-only.
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.handle(backgroundTasks) }
+            return
+        }
         loopManager.requestGlucoseBackfillIfNecessary()
 
         for task in backgroundTasks {
             switch task {
-            case let bgTask as WKApplicationRefreshBackgroundTask:
+            case let task as WKApplicationRefreshBackgroundTask:
+                // Fallback path for the glucose widget: ask the phone for its current context,
+                // and hold the task briefly so the reply can land and reach the widget.
                 log.default("Processing WKApplicationRefreshBackgroundTask")
-                scheduleBackgroundRefresh()
-                // Read cached context directly -- no activation needed
-                let rawCtx = WCSession.default.receivedApplicationContext
-                log.default("Background wake: rawCtx has %d keys, gv=%{public}@", rawCtx.count, String(describing: rawCtx["gv"]))
-                self.writeGlucoseFromRawContext(rawCtx)
-                if #available(watchOSApplicationExtension 9.0, *) {
-                    WidgetCenter.shared.reloadAllTimelines()
-                }
-                if WCSession.default.activationState != .activated {
-                    WCSession.default.activate()
-                }
-                // Hold task 2 sec for fresh WCSession data
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                    let freshCtx = WCSession.default.receivedApplicationContext
-                    self.log.default("After 2s: freshCtx gv=%{public}@", String(describing: freshCtx["gv"]))
-                    self.writeGlucoseFromRawContext(freshCtx)
-                    if #available(watchOSApplicationExtension 9.0, *) {
-                        WidgetCenter.shared.reloadAllTimelines()
-                    }
-                    if #available(watchOSApplicationExtension 4.0, *) {
-                        bgTask.setTaskCompletedWithSnapshot(false)
-                    } else {
-                        bgTask.setTaskCompleted()
-                    }
-                }
-                return // Don't fall through to immediate task completion
+                scheduleWidgetBackgroundRefresh()
+                holdRefreshTask(task)
+                continue
+            case let task as WKBluetoothAlertRefreshBackgroundTask:
+                // A connect the system held for the CGM relaunched or woke the app: keep it running
+                // through the reading rather than completing the task at once.
+                log.default("Processing WKBluetoothAlertRefreshBackgroundTask")
+                holdBluetoothTask(task)
+                continue
             case let task as WKSnapshotRefreshBackgroundTask:
                 log.default("Processing WKSnapshotRefreshBackgroundTask")
                 task.setTaskCompleted(restoredDefaultState: false, estimatedSnapshotExpiration: Date(timeIntervalSinceNow: TimeInterval(minutes: 5)), userInfo: nil)
-                return  // Don't call the standard setTaskCompleted handler
+                continue  // Don't call the standard setTaskCompleted handler
             case is WKURLSessionRefreshBackgroundTask:
                 break
             case let task as WKWatchConnectivityRefreshBackgroundTask:
@@ -152,7 +169,7 @@ final class ExtensionDelegate: NSObject, WKExtensionDelegate {
                 }
 
                 completePendingConnectivityTasksIfNeeded()
-                return // Defer calls to the setTaskCompleted handler
+                continue // Defer calls to the setTaskCompleted handler
             default:
                 break
             }
@@ -165,57 +182,50 @@ final class ExtensionDelegate: NSObject, WKExtensionDelegate {
         }
     }
 
-    /// Writes glucose from a raw WatchContext dict to shared UserDefaults.
-    /// No WCSession activation needed -- reads raw keys directly.
-    private func writeGlucoseFromRawContext(_ rawContext: [String: Any]) {
-        guard let groupID = Bundle.main.object(forInfoDictionaryKey: "AppGroupIdentifier") as? String,
-              let defaults = UserDefaults(suiteName: groupID) else { return }
-        if let gv = rawContext["gv"] as? Double, gv > 0 {
-            defaults.set(gv, forKey: "widget_glucose_value")
+    private var pendingConnectivityTasks: [WKWatchConnectivityRefreshBackgroundTask] = []
+
+    // MARK: - WidgetKit glucose widget
+
+    /// The glucose date last handed to the widget. Reloads from the background are budgeted by
+    /// watchOS, so only a new reading spends one.
+    private var lastWidgetGlucoseDate: Date?
+
+    /// Hands the newest glucose (the watch's own CGM reading when it is newer than the phone's) to
+    /// the WidgetKit extension and reloads its timeline.
+    private func updateGlucoseWidget(force: Bool = false) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard let context = loopManager.glucoseDisplayContext,
+              let glucose = context.glucose,
+              let date = context.glucoseDate
+        else {
+            return
         }
-        if let gd = rawContext["gd"] as? Date {
-            defaults.set(gd, forKey: "widget_glucose_date")
+        let isNew = lastWidgetGlucoseDate.map { date > $0 } ?? true
+        guard isNew || force else { return }
+
+        let unit = context.displayGlucoseUnit ?? .milligramsPerDeciliter
+        let payload = WidgetGlucosePayload(
+            value: glucose.doubleValue(for: unit),
+            unit: unit.unitString,
+            date: date,
+            trend: context.glucoseTrend?.symbol
+        )
+        if isNew {
+            guard WidgetGlucoseKeychain.write(payload) else {
+                log.error("Could not store glucose for the widget")
+                return
+            }
+            lastWidgetGlucoseDate = date
         }
-        if let gu = rawContext["gu"] as? String {
-            defaults.set(gu, forKey: "widget_glucose_unit")
-        }
-        if let gt = rawContext["gt"] as? Int,
-           let trend = GlucoseTrend(rawValue: gt) {
-            defaults.set(trend.symbol, forKey: "widget_glucose_trend")
-        } else {
-            defaults.removeObject(forKey: "widget_glucose_trend")
-        }
+        log.default("Reloading glucose widget timeline (new reading: %d)", isNew ? 1 : 0)
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
-    /// Writes the current glucose context to shared App Group UserDefaults
-    /// so the WidgetKit widget can read it, even if loopManagerDidUpdateContext
-    /// hasn't fired yet.
-    private func writeGlucoseToSharedDefaults() {
-        guard let context = loopManager.activeContext,
-              let groupID = Bundle.main.object(forInfoDictionaryKey: "AppGroupIdentifier") as? String,
-              let defaults = UserDefaults(suiteName: groupID) else { return }
-        if let glucose = context.glucose, let unit = context.displayGlucoseUnit {
-            defaults.set(glucose.doubleValue(for: unit), forKey: "widget_glucose_value")
-            defaults.set(unit.unitString, forKey: "widget_glucose_unit")
-        }
-        if let date = context.glucoseDate {
-            defaults.set(date, forKey: "widget_glucose_date")
-        }
-        if let trend = context.glucoseTrend {
-            defaults.set(trend.symbol, forKey: "widget_glucose_trend")
-        } else {
-            defaults.removeObject(forKey: "widget_glucose_trend")
-        }
-    }
-
-    /// Schedules a background app refresh ~5 minutes from now.
-    /// When the task fires, the app wakes briefly, reloads WidgetKit
-    /// timelines, and schedules the next refresh -- creating a chain that
-    /// keeps the glucose complication up-to-date.
-    private func scheduleBackgroundRefresh() {
-        let preferredDate = Date(timeIntervalSinceNow: 5 * 60)
-        WKExtension.shared().scheduleBackgroundRefresh(
-            withPreferredDate: preferredDate,
+    /// Chains background refreshes. Each one asks the phone for its context, which covers the
+    /// times the watch has no direct CGM link to wake it.
+    private func scheduleWidgetBackgroundRefresh() {
+        WKApplication.shared().scheduleBackgroundRefresh(
+            withPreferredDate: Date(timeIntervalSinceNow: TimeInterval(minutes: 15)),
             userInfo: nil
         ) { error in
             if let error = error {
@@ -224,7 +234,66 @@ final class ExtensionDelegate: NSObject, WKExtensionDelegate {
         }
     }
 
-    private var pendingConnectivityTasks: [WKWatchConnectivityRefreshBackgroundTask] = []
+    /// Completes the refresh task once the phone answered, or after 10 s. Completed exactly once.
+    private func holdRefreshTask(_ task: WKApplicationRefreshBackgroundTask) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        var completed = false
+        let complete: () -> Void = { [weak self] in
+            dispatchPrecondition(condition: .onQueue(.main))
+            guard !completed else { return }
+            completed = true
+            self?.updateGlucoseWidget()
+            task.setTaskCompletedWithSnapshot(false)
+        }
+        task.expirationHandler = {
+            DispatchQueue.main.async { complete() }
+        }
+        if WCSession.default.activationState != .activated {
+            WCSession.default.activate()
+        }
+        updateGlucoseWidget()
+        loopManager.requestContextUpdate {
+            // The reply's context is applied on main before this runs; give its notification a beat.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { complete() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { complete() }
+    }
+
+    /// The one Bluetooth wake task held at a time, and every task completed, kept so a task handed over
+    /// again (WatchKit does, even in a later wake) is never completed twice, which throws.
+    private var heldBluetoothTask: WKBluetoothAlertRefreshBackgroundTask?
+    private var completedBluetoothTasks: [WKBluetoothAlertRefreshBackgroundTask] = []
+
+    /// Holds a Bluetooth wake 25 s, through the CGM's reading, or until the system expires it. Later
+    /// deliveries while one is held are completed on arrival.
+    private func holdBluetoothTask(_ task: WKBluetoothAlertRefreshBackgroundTask) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard task !== heldBluetoothTask else { return }
+        guard heldBluetoothTask == nil else {
+            completeBluetoothTask(task)
+            return
+        }
+        heldBluetoothTask = task
+        task.expirationHandler = { [weak self] in
+            DispatchQueue.main.async { self?.completeBluetoothTask(task) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25) { [weak self] in
+            self?.completeBluetoothTask(task)
+        }
+    }
+
+    private func completeBluetoothTask(_ task: WKBluetoothAlertRefreshBackgroundTask) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        if task === heldBluetoothTask {
+            heldBluetoothTask = nil
+        }
+        guard !completedBluetoothTasks.contains(where: { $0 === task }) else { return }
+        completedBluetoothTasks.append(task)
+        if completedBluetoothTasks.count > 256 {
+            completedBluetoothTasks.removeFirst(64)
+        }
+        task.setTaskCompletedWithSnapshot(false)
+    }
 
     private func completePendingConnectivityTasksIfNeeded() {
         if WCSession.default.activationState == .activated && !WCSession.default.hasContentPending {
@@ -241,15 +310,12 @@ final class ExtensionDelegate: NSObject, WKExtensionDelegate {
     }
 
     func handle(_ userActivity: NSUserActivity) {
-        if #available(watchOSApplicationExtension 5.0, *) {
-            switch userActivity.activityType {
-            case NSUserActivity.newCarbEntryActivityType, NSUserActivity.didAddCarbEntryOnWatchActivityType:
-                if let statusController = WKExtension.shared().visibleInterfaceController as? HUDInterfaceController {
-                    statusController.addCarbs()
-                }
-            default:
-                break
-            }
+        switch userActivity.activityType {
+        case NSUserActivity.newCarbEntryActivityType, NSUserActivity.didAddCarbEntryOnWatchActivityType:
+            usageRecorder.didDisplayScreen("carbEntry")
+            loopManager.bolusViewModel = CarbAndBolusFlowViewModel(configuration: .carbEntry(nil))
+        default:
+            break
         }
     }
 
@@ -262,11 +328,18 @@ final class ExtensionDelegate: NSObject, WKExtensionDelegate {
         if context.displayGlucoseUnit == nil {
             let type = HKQuantityType.quantityType(forIdentifier: .bloodGlucose)!
             loopManager.healthStore.preferredUnits(for: [type]) { (units, error) in
-                context.displayGlucoseUnit = units[type]
-
-                DispatchQueue.main.async {
-                    self.loopManager.updateContext(context)
+                defer {
+                    DispatchQueue.main.async {
+                        self.loopManager.updateContext(context)
+                    }
                 }
+                
+                guard let unit = units[type] else {
+                    context.displayGlucoseUnit = nil
+                    return
+                }
+                
+                context.displayGlucoseUnit = LoopUnit(from: unit)
             }
         } else {
             DispatchQueue.main.async {
@@ -278,8 +351,8 @@ final class ExtensionDelegate: NSObject, WKExtensionDelegate {
     private func loopManagerDidUpdateContext() {
         dispatchPrecondition(condition: .onQueue(.main))
 
-        if WKExtension.shared().applicationState != .active {
-            WKExtension.shared().scheduleSnapshotRefresh(withPreferredDate: Date(), userInfo: nil) { (error) in
+        if WKApplication.shared().applicationState != .active {
+            WKApplication.shared().scheduleSnapshotRefresh(withPreferredDate: Date(), userInfo: nil) { (error) in
                 if let error = error {
                     self.log.error("scheduleSnapshotRefresh error: %{public}@", String(describing: error))
                 }
@@ -293,37 +366,78 @@ final class ExtensionDelegate: NSObject, WKExtensionDelegate {
             server.reloadTimeline(for: complication)
         }
 
-        // Write glucose data to the shared App Group UserDefaults
-        // so the WidgetKit widget extension can read it.
-        if let context = loopManager.activeContext,
-           let groupID = Bundle.main.object(forInfoDictionaryKey: "AppGroupIdentifier") as? String,
-           let defaults = UserDefaults(suiteName: groupID) {
-            if let glucose = context.glucose, let unit = context.displayGlucoseUnit {
-                defaults.set(glucose.doubleValue(for: unit), forKey: "widget_glucose_value")
-                defaults.set(unit.unitString, forKey: "widget_glucose_unit")
-            }
-            if let date = context.glucoseDate {
-                defaults.set(date, forKey: "widget_glucose_date")
-            }
-            if let trend = context.glucoseTrend {
-                defaults.set(trend.symbol, forKey: "widget_glucose_trend")
-            } else {
-                defaults.removeObject(forKey: "widget_glucose_trend")
-            }
-        }
+        updateGlucoseWidget()
+    }
+}
 
-        // Reload WidgetKit complications
-        if #available(watchOSApplicationExtension 9.0, *) {
-            WidgetCenter.shared.reloadAllTimelines()
+// MARK: - Glucose shared with the WidgetKit extension
+
+/// Mirrors the type of the same name in `WatchWidget Extension/GlucoseWidget.swift`.
+struct WidgetGlucosePayload: Codable {
+    let value: Double
+    let unit: String
+    let date: Date
+    let trend: String?
+}
+
+/// One keychain item in an access group the watch app and its widget extension share. A shared
+/// keychain group needs only the team prefix, not an App Group registered on the developer portal.
+enum WidgetGlucoseKeychain {
+    static let service = "com.loopkit.Loop.WatchWidgetGlucose"
+    static let account = "latest"
+
+    /// `<team prefix>com.loopkit.LoopWatchShared`, or nil to use the first entitled group (the same one).
+    static var accessGroup: String? {
+        guard let prefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String, !prefix.isEmpty else {
+            return nil
         }
+        return prefix + "com.loopkit.LoopWatchShared"
+    }
+
+    private static var baseQuery: [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return query
+    }
+
+    @discardableResult
+    static func write(_ payload: WidgetGlucosePayload) -> Bool {
+        guard let data = try? JSONEncoder().encode(payload) else { return false }
+        // The widget reads this while the watch is locked on the wrist.
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        var status = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            status = SecItemAdd(baseQuery.merging(attributes) { $1 } as CFDictionary, nil)
+        }
+        return status == errSecSuccess
     }
 }
 
 
 extension ExtensionDelegate: WCSessionDelegate {
     func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+        log.default("activationDidCompleteWith %{public}@", String(describing: activationState))
+
+        log.default("activationDidCompleteWith rootInterfaceController = %{public}@", String(describing: WKApplication.shared().rootInterfaceController))
+        log.default("activationDidCompleteWith visibleInterfaceController = %{public}@", String(describing: WKApplication.shared().visibleInterfaceController))
+
         if activationState == .activated {
             updateContext(session.receivedApplicationContext)
+            Task { @MainActor in
+                self.usageRecorder.sendCompletedDays()
+            }
+            Task {
+                await loopManager.requestSettingsUpdate()
+            }
         }
     }
 
@@ -340,9 +454,9 @@ extension ExtensionDelegate: WCSessionDelegate {
 
         switch name {
         case LoopSettingsUserInfo.name:
-            if let settings = LoopSettingsUserInfo(rawValue: userInfo)?.settings {
+            if let loopSettings = LoopSettingsUserInfo(rawValue: userInfo) {
                 DispatchQueue.main.async {
-                    self.loopManager.settings = settings
+                    self.loopManager.watchInfo = loopSettings
                 }
             } else {
                 log.error("Could not decode LoopSettingsUserInfo: %{public}@", userInfo)
@@ -365,15 +479,17 @@ extension ExtensionDelegate: WCSessionDelegate {
     }
 }
 
-
 extension ExtensionDelegate: UNUserNotificationCenterDelegate {
-    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+
+        log.default("UNNotificationResponse rootInterfaceController = %{public}@", String(describing: WKApplication.shared().rootInterfaceController))
+        log.default("UNNotificationResponse visibleInterfaceController = %{public}@", String(describing: WKApplication.shared().visibleInterfaceController))
+
+        usageRecorder.didRespondToNotification()
+
         switch response.actionIdentifier {
         case UNNotificationDefaultActionIdentifier:
-            guard
-                response.notification.request.identifier == LoopNotificationCategory.missedMeal.rawValue,
-                let statusController = WKExtension.shared().visibleInterfaceController as? HUDInterfaceController
-            else {
+            guard response.notification.request.identifier == LoopNotificationCategory.missedMeal.rawValue else {
                 break
             }
 
@@ -383,21 +499,55 @@ extension ExtensionDelegate: UNUserNotificationCenterDelegate {
                 let mealTime = userInfo[LoopNotificationUserInfoKey.missedMealTime.rawValue] as? Date,
                 let carbAmount = userInfo[LoopNotificationUserInfoKey.missedMealCarbAmount.rawValue] as? Double
             {
-                let missedEntry = NewCarbEntry(quantity: HKQuantity(unit: .gram(),
+                let missedEntry = NewCarbEntry(syncIdentifier: UUID().uuidString, quantity: LoopQuantity(unit: .gram,
                                                                          doubleValue: carbAmount),
                                                     startDate: mealTime,
                                                     foodType: nil,
                                                     absorptionTime: nil)
-                statusController.addCarbs(initialEntry: missedEntry)
+                loopManager.bolusViewModel = CarbAndBolusFlowViewModel(configuration: .carbEntry(missedEntry))
             // Otherwise, just provide the ability to add carbs
             } else {
-                statusController.addCarbs()
+                loopManager.bolusViewModel = CarbAndBolusFlowViewModel(configuration: .carbEntry(nil))
             }
+        case NotificationManager.Action.startPreset.rawValue:
+            // Response contains the preset id and alert id
+            let userInfo = response.notification.request.content.userInfo
+            guard let presetIdentifier = userInfo[LoopNotificationUserInfoKey.presetId.rawValue] as? String,
+                  let alertIdentifier = userInfo[LoopNotificationUserInfoKey.alertTypeID.rawValue] as? LoopKit.Alert.AlertIdentifier,
+                  let managerIdentifier = userInfo[LoopNotificationUserInfoKey.managerIDForAlert.rawValue] as? String
+            else {
+                log.default("Unable to find keys in userInfo: %{public}@", String(describing: userInfo))
+                return
+            }
+            log.default("Setting up PendingPresetReminder(presetIdentifier: %{public}@, alertIdentifier: %{public}@), managerIdentifier: %{public}@", presetIdentifier, alertIdentifier, managerIdentifier)
+
+            loopManager.pendingPresetReminder = PendingPresetReminder(
+                presetIdentifier: presetIdentifier,
+                alertIdentifier: alertIdentifier,
+                managerIdentifier: managerIdentifier
+            )
+
+            guard let visibleVC = WKApplication.shared().visibleInterfaceController else {
+                log.error("no visible interface controller for presenting preset reminder!")
+                return
+            }
+
+            guard let preset = loopManager.selectablePresets.first(where: { $0.id == presetIdentifier }) else {
+                log.error("Unable to find preset %{public}@", presetIdentifier)
+                return
+            }
+
+            visibleVC.presentController(withName: "PresetConfirmHostingController", context: preset)
+
         default:
+            let userInfo = response.notification.request.content.userInfo
+            if let alertIdentifier = userInfo[LoopNotificationUserInfoKey.alertTypeID.rawValue] as? LoopKit.Alert.AlertIdentifier,
+               let managerIdentifier = userInfo[LoopNotificationUserInfoKey.managerIDForAlert.rawValue] as? String
+            {
+                await loopManager.sendUserSelectedNotificationActionMessage(alertIdentifier: alertIdentifier, managerIdentifier: managerIdentifier, actionIdentifier: response.actionIdentifier)
+            }
             break
         }
-
-        completionHandler()
     }
     
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
@@ -407,23 +557,12 @@ extension ExtensionDelegate: UNUserNotificationCenterDelegate {
 
 
 extension ExtensionDelegate {
-    static let didBecomeActiveNotification = Notification.Name("com.loopkit.Loop.LoopWatch.didBecomeActive")
-
-    static let willResignActiveNotification = Notification.Name("com.loopkit.Loop.LoopWatch.willResignActive")
-
     /// Global shortcut to present an alert for a specific error out-of-context with a specific interface controller.
     ///
     /// - parameter error: The error whose contents to display
     func present(_ error: Error) {
         dispatchPrecondition(condition: .onQueue(.main))
 
-        WKExtension.shared().rootInterfaceController?.presentAlert(withTitle: error.localizedDescription, message: (error as NSError).localizedRecoverySuggestion ?? (error as NSError).localizedFailureReason, preferredStyle: .alert, actions: [WKAlertAction.dismissAction()])
-    }
-}
-
-
-fileprivate extension WKExtension {
-    var extensionDelegate: ExtensionDelegate! {
-        return delegate as? ExtensionDelegate
+        WKApplication.shared().rootInterfaceController?.presentAlert(withTitle: error.localizedDescription, message: (error as NSError).localizedRecoverySuggestion ?? (error as NSError).localizedFailureReason, preferredStyle: .alert, actions: [WKAlertAction.dismissAction()])
     }
 }

@@ -1,19 +1,67 @@
 import WidgetKit
 import SwiftUI
+import Security
+
+// MARK: - Glucose shared by the watch app
+
+/// Mirrors the type of the same name in `WatchApp Extension/ExtensionDelegate.swift`.
+struct WidgetGlucosePayload: Codable {
+    let value: Double
+    let unit: String
+    let date: Date
+    let trend: String?
+}
+
+/// Reads the keychain item the watch app writes on every new glucose reading.
+enum WidgetGlucoseKeychain {
+    static let service = "com.loopkit.Loop.WatchWidgetGlucose"
+    static let account = "latest"
+
+    static var accessGroup: String? {
+        guard let prefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String, !prefix.isEmpty else {
+            return nil
+        }
+        return prefix + "com.loopkit.LoopWatchShared"
+    }
+
+    static func read() -> WidgetGlucosePayload? {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else {
+            return nil
+        }
+        return try? JSONDecoder().decode(WidgetGlucosePayload.self, from: data)
+    }
+}
+
+// MARK: - Timeline
 
 struct GlucoseEntry: TimelineEntry {
+    /// When this entry starts showing.
     let date: Date
     let glucose: String
     let trend: String
-    let age: String
+    /// When the reading was taken; nil when there is none. Views render its age live.
+    let glucoseDate: Date?
     let isStale: Bool
-    let dateString: String
+
     static var placeholder: GlucoseEntry {
-        GlucoseEntry(date: Date(), glucose: "120", trend: "→", age: "1m", isStale: false, dateString: "Apr 3")
+        GlucoseEntry(date: Date(), glucose: "120", trend: "→", glucoseDate: Date(), isStale: false)
     }
 }
 
 struct GlucoseTimelineProvider: TimelineProvider {
+    /// A reading older than this is shown dimmed with its value replaced by dashes.
     let stalenessInterval: TimeInterval = 15 * 60
 
     func placeholder(in context: Context) -> GlucoseEntry { .placeholder }
@@ -23,71 +71,52 @@ struct GlucoseTimelineProvider: TimelineProvider {
             completion(.placeholder)
             return
         }
-        completion(readGlucose())
+        completion(entries(at: Date()).first ?? .placeholder)
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<GlucoseEntry>) -> Void) {
-        let entry = readGlucose()
-        var entries: [GlucoseEntry] = [entry]
-
-        if !entry.isStale {
-            let df = DateFormatter(); df.dateFormat = "MMM d"
-            let staleDate = Date().addingTimeInterval(stalenessInterval)
-            entries.append(GlucoseEntry(
-                date: staleDate, glucose: "---", trend: "", age: "",
-                isStale: true, dateString: df.string(from: staleDate)
-            ))
-        }
-
-        completion(Timeline(entries: entries, policy: .after(Date().addingTimeInterval(5 * 60))))
+        // The watch app reloads this timeline on every new reading. The policy date is only a
+        // safety net, kept long so it doesn't eat the reload budget those readings need.
+        completion(Timeline(entries: entries(at: Date()), policy: .after(Date().addingTimeInterval(30 * 60))))
     }
 
-    /// Reads glucose from the shared App Group UserDefaults.
-    /// The WatchApp Extension writes here whenever it receives
-    /// new glucose data from the phone via WatchConnectivity.
-    private func readGlucose() -> GlucoseEntry {
-        let df = DateFormatter(); df.dateFormat = "MMM d"
-        let dateStr = df.string(from: Date())
-        let staleEntry = GlucoseEntry(
-            date: Date(), glucose: "---", trend: "", age: "", isStale: true, dateString: dateStr
-        )
-
-        // Read the App Group identifier from Info.plist
-        guard let groupID = Bundle.main.object(forInfoDictionaryKey: "AppGroupIdentifier") as? String,
-              !groupID.isEmpty,
-              let defaults = UserDefaults(suiteName: groupID) else {
-            return staleEntry
+    /// The current reading, followed by the moment it turns stale.
+    private func entries(at now: Date) -> [GlucoseEntry] {
+        guard let payload = WidgetGlucoseKeychain.read(), payload.value > 0 else {
+            return [GlucoseEntry(date: now, glucose: "---", trend: "", glucoseDate: nil, isStale: true)]
         }
 
-        let glucoseValue = defaults.double(forKey: "widget_glucose_value")
-        guard glucoseValue > 0,
-              let glucoseDate = defaults.object(forKey: "widget_glucose_date") as? Date else {
-            return staleEntry
+        let staleEntry = GlucoseEntry(date: max(now, payload.date.addingTimeInterval(stalenessInterval)),
+                                      glucose: "---", trend: "", glucoseDate: payload.date, isStale: true)
+        if now.timeIntervalSince(payload.date) > stalenessInterval {
+            return [staleEntry]
         }
 
-        let trendSymbol = defaults.string(forKey: "widget_glucose_trend") ?? ""
-        let unitStr = defaults.string(forKey: "widget_glucose_unit") ?? "mg/dL"
-
-        let glucoseStr: String
-        if unitStr == "mmol/L" {
-            glucoseStr = String(format: "%.1f", glucoseValue)
+        let glucose: String
+        if payload.unit.hasPrefix("mmol") {
+            glucose = String(format: "%.1f", payload.value)
         } else {
-            glucoseStr = String(format: "%.0f", glucoseValue)
+            glucose = String(format: "%.0f", payload.value)
         }
+        return [
+            GlucoseEntry(date: now, glucose: glucose, trend: payload.trend ?? "", glucoseDate: payload.date, isStale: false),
+            staleEntry,
+        ]
+    }
+}
 
-        let sec = Date().timeIntervalSince(glucoseDate)
-        let stale = sec > stalenessInterval
-        let min = Int(sec / 60)
-        let age: String
-        if min < 1 { age = "now" }
-        else if min < 60 { age = "\(min)m" }
-        else { age = "\(min/60)h\(min%60)m" }
+// MARK: - Views
 
-        return GlucoseEntry(
-            date: Date(), glucose: stale ? "---" : glucoseStr,
-            trend: stale ? "" : trendSymbol, age: age,
-            isStale: stale, dateString: dateStr
-        )
+/// The reading's age, counted by the system so it stays true between timeline reloads.
+struct AgeText: View {
+    let glucoseDate: Date?
+
+    var body: some View {
+        if let glucoseDate {
+            Text(glucoseDate, style: .relative)
+        } else {
+            Text("no data")
+        }
     }
 }
 
@@ -101,11 +130,13 @@ struct CircularView: View {
                     .font(.system(size: entry.glucose.count > 3 ? 13 : 15, weight: .bold, design: .rounded))
                     .foregroundColor(entry.isStale ? .gray : .white)
                     .minimumScaleFactor(0.7)
-                if !entry.age.isEmpty {
-                    Text(entry.age)
-                        .font(.system(size: 9, design: .rounded))
-                        .foregroundColor(.secondary)
-                }
+                AgeText(glucoseDate: entry.glucoseDate)
+                    .font(.system(size: 9, design: .rounded))
+                    .foregroundColor(entry.isStale ? .red : .secondary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                    .padding(.horizontal, 4)
             }
         }
     }
@@ -114,13 +145,11 @@ struct CircularView: View {
 struct CornerView: View {
     let entry: GlucoseEntry
     var body: some View {
-        Text(entry.age)
-            .font(.system(size: 12, weight: .semibold, design: .rounded))
-            .foregroundColor(entry.isStale ? .gray : .secondary)
+        Text(entry.glucose + entry.trend)
+            .font(.system(size: 16, weight: .bold, design: .rounded))
+            .foregroundColor(entry.isStale ? .gray : .white)
             .widgetLabel {
-                Text(entry.glucose + entry.trend + "  " + entry.dateString)
-                    .font(.system(size: 16, weight: .bold, design: .rounded))
-                    .foregroundColor(entry.isStale ? .gray : .white)
+                AgeText(glucoseDate: entry.glucoseDate)
             }
     }
 }
@@ -133,13 +162,14 @@ struct RectangularView: View {
                 Text(entry.glucose + entry.trend)
                     .font(.system(size: 22, weight: .bold, design: .rounded))
                     .foregroundColor(entry.isStale ? .gray : .white)
-                HStack(spacing: 4) {
-                    Text(entry.dateString)
-                    Text("|")
-                    Text(entry.age).foregroundColor(entry.isStale ? .red : .secondary)
+                HStack(spacing: 3) {
+                    AgeText(glucoseDate: entry.glucoseDate)
+                    if entry.glucoseDate != nil {
+                        Text("ago")
+                    }
                 }
                 .font(.system(size: 11))
-                .foregroundColor(.secondary)
+                .foregroundColor(entry.isStale ? .red : .secondary)
             }
             Spacer()
         }
@@ -149,7 +179,11 @@ struct RectangularView: View {
 struct InlineView: View {
     let entry: GlucoseEntry
     var body: some View {
-        Text("\(entry.glucose)\(entry.trend) | \(entry.dateString) | \(entry.age)")
+        if let glucoseDate = entry.glucoseDate {
+            Text("\(entry.glucose)\(entry.trend) · \(glucoseDate, style: .relative)")
+        } else {
+            Text("\(entry.glucose) · no data")
+        }
     }
 }
 
@@ -159,6 +193,7 @@ struct GlucoseWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: GlucoseTimelineProvider()) { entry in
             GlucoseWidgetView(entry: entry)
+                .containerBackground(.clear, for: .widget)
         }
         .configurationDisplayName("Glucose")
         .description("Live glucose from Loop")

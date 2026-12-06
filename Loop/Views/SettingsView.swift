@@ -6,13 +6,15 @@
 //  Copyright © 2020 LoopKit Authors. All rights reserved.
 //
 
+import HealthKit
 import LoopKit
 import LoopKitUI
 import MockKit
 import SwiftUI
-import HealthKit
+import LoopUI
+import UIKit
 
-public struct SettingsView: View {
+struct SettingsView: View {
     @EnvironmentObject private var displayGlucosePreference: DisplayGlucosePreference
     @Environment(\.dismissAction) private var dismiss
     @Environment(\.appName) private var appName
@@ -20,8 +22,9 @@ public struct SettingsView: View {
     @Environment(\.carbTintColor) private var carbTintColor
     @Environment(\.glucoseTintColor) private var glucoseTintColor
     @Environment(\.insulinTintColor) private var insulinTintColor
+    @Environment(\.isInvestigationalDevice) private var isInvestigationalDevice
 
-    @ObservedObject var viewModel: SettingsViewModel
+    @State var viewModel: SettingsViewModel
     @ObservedObject var versionUpdateViewModel: VersionUpdateViewModel
 
     enum Destination {
@@ -32,9 +35,10 @@ public struct SettingsView: View {
             
             case deleteCGMData
             case deletePumpData
+            case deleteAllTestingData
         }
         
-        enum ActionSheet: String, Identifiable {
+        enum PluginPicker: String, Identifiable {
             var id: String {
                 rawValue
             }
@@ -50,16 +54,19 @@ public struct SettingsView: View {
             }
             
             case favoriteFoods
+            case presets
         }
     }
     
-    @State private var actionSheet: Destination.ActionSheet?
+    @State private var pluginPicker: Destination.PluginPicker?
     @State private var alert: Destination.Alert?
     @State private var sheet: Destination.Sheet?
+    @State private var pluginSelection: (() -> Void)?
+    @State private var setupChange: SetupChange?
     
     var localizedAppNameAndVersion: String
 
-    public init(viewModel: SettingsViewModel, localizedAppNameAndVersion: String) {
+    init(viewModel: SettingsViewModel, localizedAppNameAndVersion: String) {
         self.viewModel = viewModel
         self.versionUpdateViewModel = viewModel.versionUpdateViewModel
         self.localizedAppNameAndVersion = localizedAppNameAndVersion
@@ -73,14 +80,17 @@ public struct SettingsView: View {
                     if versionUpdateViewModel.softwareUpdateAvailable {
                         softwareUpdateSection
                     }
-                    if FeatureFlags.automaticBolusEnabled {
+                    if FeatureFlags.dosingStrategySelectionEnabled {
                         dosingStrategySection
                     }
                     alertManagementSection
+                    statisticsSection
                     if viewModel.pumpManagerSettingsViewModel.isSetUp() {
-                        configurationSection
+                        therapySection
                     }
+                    presetsSection
                     deviceSettingsSection
+                    healthAccessSection
                     if FeatureFlags.allowExperimentalFeatures {
                         favoriteFoodsSection
                     }
@@ -93,8 +103,12 @@ public struct SettingsView: View {
                         servicesSection
                     }
 
-                    ForEach(customSections) { customSectionName in
-                        menuItemsForSection(name: customSectionName)
+                    // Catch-all for menu items without a dedicated section (e.g. .custom).
+                    // .configuration items render in the configuration section and
+                    // .support items in the Support section, so exclude both to avoid
+                    // showing them twice.
+                    ForEach(pluginMenuItems.filter({ $0.section != .support && $0.section != .configuration })) { item in
+                        item.view
                     }
 
                     supportSection
@@ -107,19 +121,51 @@ public struct SettingsView: View {
             .insetGroupedListStyle()
             .navigationBarTitle(Text(NSLocalizedString("Settings", comment: "Settings screen title")))
             .navigationBarItems(trailing: dismissButton)
+            .fullScreenCover(item: $pluginPicker, onDismiss: {
+                pluginSelection?()
+                pluginSelection = nil
+            }) { picker in
+                pluginPickerView(for: picker)
+            }
             .alert(item: $alert) { alert in
                 switch alert {
                 case .deleteCGMData:
                     return makeDeleteAlert(for: self.viewModel.cgmManagerSettingsViewModel)
                 case .deletePumpData:
                     return makeDeleteAlert(for: self.viewModel.pumpManagerSettingsViewModel)
+                case .deleteAllTestingData:
+                    return SwiftUI.Alert(title: Text("Delete All Testing Data"),
+                                         message: Text("Are you sure you want to delete all your testing Data?\n(This action is not reversible)"),
+                                         primaryButton: .cancel(),
+                                         secondaryButton: .destructive(Text("Delete"), action: viewModel.deleteAllTestingData))
                 }
             }
             .sheet(item: $sheet) { sheet in
-                switch sheet {
-                case .favoriteFoods:
-                    FavoriteFoodsView()
+                Group {
+                    switch sheet {
+                    case .presets:
+                        if let carbStore = viewModel.deviceManager?.carbStore, let doseStore = viewModel.deviceManager?.doseStore, let glucoseStore = viewModel.deviceManager?.glucoseStore {
+                            PresetsView(
+                                roundBasalRate: viewModel.deliveryDelegate?.roundBasalRate,
+                                carbStore: carbStore,
+                                doseStore: doseStore,
+                                glucoseStore: glucoseStore,
+                                trainingContent: viewModel.availableSupports.flatMap({ $0.trainingMedia(for: .presets) }),
+                                automationHistory: { viewModel.delegate?.automationHistory ?? [] }
+                            )
+                        }
+                    case .favoriteFoods:
+                        FavoriteFoodsView(insightsDelegate: viewModel.favoriteFoodInsightsDelegate)
+                    }
                 }
+                .environmentObject(displayGlucosePreference)
+                .environment(\.dismissAction, self.dismiss)
+                .environment(\.appName, self.appName)
+                .environment(\.chartColorPalette, .primary)
+                .environment(\.carbTintColor, self.carbTintColor)
+                .environment(\.glucoseTintColor, self.glucoseTintColor)
+                .environment(\.guidanceColors, self.guidanceColors)
+                .environment(\.insulinTintColor, self.insulinTintColor)
             }
         }
         .navigationViewStyle(.stack)
@@ -133,28 +179,11 @@ public struct SettingsView: View {
         }
     }
 
-    private var customSections: [String] {
-        pluginMenuItems.compactMap { item in
-            if case .custom(let name) = item.section {
-                return name
-            } else {
-                return nil
-            }
-        }
-    }
-    
     private var closedLoopToggleState: Binding<Bool> {
         Binding(
-            get: { self.viewModel.isClosedLoopAllowed && self.viewModel.closedLoopPreference },
+            get: { self.viewModel.closedLoopPreference },
             set: { self.viewModel.closedLoopPreference = $0 }
         )
-    }
-}
-
-extension String: Identifiable {
-    public typealias ID = Int
-    public var id: Int {
-        return hash
     }
 }
 
@@ -174,33 +203,65 @@ extension SettingsView {
     private var dismissButton: some View {
         Button(action: dismiss) {
             Text("Done").bold()
-        }
+        }.accessibilityIdentifier("button_done")
     }
     
     private var loopSection: some View {
-        Section(header: SectionHeader(label: localizedAppNameAndVersion)) {
-            Toggle(isOn: closedLoopToggleState) {
-                VStack(alignment: .leading) {
-                    Text("Closed Loop", comment: "The title text for the looping enabled switch cell")
-                        .padding(.vertical, 3)
-                    if !viewModel.isOnboardingComplete {
-                        DescriptiveText(label: NSLocalizedString("Closed Loop requires Setup to be Complete", comment: "The description text for the looping enabled switch cell when onboarding is not complete"))
-                    } else if let closedLoopDescriptiveText = viewModel.closedLoopDescriptiveText {
-                        DescriptiveText(label: closedLoopDescriptiveText)
+        Section(
+            header: Group {
+                if isInvestigationalDevice {
+                    Text(Image(systemName: "exclamationmark.triangle.fill"))
+                        .foregroundColor(guidanceColors.warning) +
+                    Text(" ") +
+                    Text("CAUTION - Investigational device. Limited by Federal (or United States) law to investigational use.")
+                }
+            }
+            .font(.footnote)
+            .textCase(nil)
+            .foregroundColor(.primary)
+            .padding(.bottom, 6)
+        ) {
+            ConfirmationToggle(
+                isOn: closedLoopToggleState,
+                confirmOn: false,
+                alertTitle: NSLocalizedString("Are you sure you want to turn automation OFF?", comment: "Closed loop alert title"),
+                alertBody: NSLocalizedString("Your pump and CGM will continue operating but the app will not make automatic adjustments. You will receive your scheduled basal rate(s).", comment: "Closed loop alert message"),
+                confirmAction: .init(label: { Text("Yes, turn OFF") })
+            ) {
+                HStack(spacing: 12) {
+                    LoopCircleView(
+                        closedLoop: viewModel.automaticDosingEnabled,
+                        freshness: viewModel.loopStatusCircleFreshness,
+                        deviceIssue: viewModel.deviceIssue
+                    )
+                    .frame(width: 36, height: 36)
+                    .padding(12)
+                    
+                    VStack(alignment: .leading) {
+                        Text("Closed Loop", comment: "The title text for the looping enabled switch cell")
+                        DescriptiveText(label: NSLocalizedString("Insulin Automation", comment: "Closed loop settings button descriptive text"))
+                        if !viewModel.isOnboardingComplete {
+                            DescriptiveText(label: NSLocalizedString("Closed Loop requires Setup to be Complete", comment: "The description text for the looping enabled switch cell when onboarding is not complete"))
+                        } else if let closedLoopDescriptiveText = viewModel.closedLoopDescriptiveText {
+                            DescriptiveText(label: closedLoopDescriptiveText)
+                        }
                     }
                 }
-                .fixedSize(horizontal: false, vertical: true)
             }
-            .disabled(!viewModel.isOnboardingComplete || !viewModel.isClosedLoopAllowed)
+            .accessibilityIdentifier("settingsViewClosedLoopToggle")
+            .disabled(!viewModel.isOnboardingComplete)
+            .padding(.vertical)
         }
     }
     
     private var softwareUpdateSection: some View {
         Section(footer: Text(viewModel.versionUpdateViewModel.footer(appName: appName))) {
             NavigationLink(destination: viewModel.versionUpdateViewModel.softwareUpdateView) {
-                Text(NSLocalizedString("Software Update", comment: "Software update button link text"))
-                Spacer()
-                viewModel.versionUpdateViewModel.icon
+                HStack {
+                    Text(NSLocalizedString("Software Update", comment: "Software update button link text"))
+                    Spacer()
+                    viewModel.versionUpdateViewModel.icon
+                }
             }
         }
     }
@@ -222,18 +283,19 @@ extension SettingsView {
         if viewModel.alertPermissionsChecker.showWarning || viewModel.alertPermissionsChecker.notificationCenterSettings.scheduledDeliveryEnabled {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundColor(.critical)
+                .accessibilityIdentifier("settingsViewAlertManagementAlertWarning")
         } else if viewModel.alertMuter.configuration.shouldMute {
             Image(systemName: "speaker.slash.fill")
-                .foregroundColor(.white)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .foregroundColor(guidanceColors.critical)
                 .padding(5)
-                .background(guidanceColors.warning)
-                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
         }
     }
 
     private var alertManagementSection: some View {
         Section {
-            NavigationLink(destination: AlertManagementView(checker: viewModel.alertPermissionsChecker, alertMuter: viewModel.alertMuter)) {
+            NavigationLink(destination: AlertManagementView(checker: viewModel.alertPermissionsChecker, alertMuter: viewModel.alertMuter, glucoseAlertManager: viewModel.deviceManager?.glucoseAlertManager, alertStore: viewModel.deviceManager?.alertManager?.alertStore)) {
                 LargeButton(
                     action: {},
                     includeArrow: false,
@@ -243,8 +305,133 @@ extension SettingsView {
                         .frame(width: 30),
                     secondaryImageView: alertWarning,
                     label: NSLocalizedString("Alert Management", comment: "Alert Permissions button text"),
-                    descriptiveText: NSLocalizedString("Alert Permissions and Mute Alerts", comment: "Alert Permissions descriptive text")
+                    descriptiveText: NSLocalizedString("iOS Permissions and Mute All App Sounds", comment: "Alert Permissions descriptive text")
                 )
+                .accessibilityIdentifier("settingsViewAlertManagement")
+            }
+            NavigationLink(destination: LiveActivityManagementView()) {
+                LargeButton(
+                    action: {},
+                    includeArrow: false,
+                    imageView: Image(systemName: "rectangle.on.rectangle")
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 30),
+                    label: NSLocalizedString("Live Activity", comment: "Live Activity settings button text"),
+                    descriptiveText: NSLocalizedString("Lock Screen, Dynamic Island, and CarPlay display", comment: "Live Activity settings descriptive text")
+                )
+                .accessibilityIdentifier("settingsViewLiveActivity")
+            }
+            NavigationLink(destination: DisplaySettingsView()) {
+                LargeButton(
+                    action: {},
+                    includeArrow: false,
+                    imageView: Image(systemName: "chart.line.uptrend.xyaxis")
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 30),
+                    label: NSLocalizedString("Display", comment: "Display settings button text"),
+                    descriptiveText: NSLocalizedString("Chart scale, time window and now line", comment: "Display settings descriptive text")
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statisticsSection: some View {
+        if let glucoseStore = viewModel.deviceManager?.glucoseStore {
+            Section {
+                NavigationLink(destination: StatisticsView(
+                    glucoseStore: glucoseStore,
+                    insulinDeliveryHistory: viewModel.insulinDeliveryHistory,
+                    scheduledBasalTotal: viewModel.therapySettings().basalRateSchedule?.total()
+                )) {
+                    LargeButton(
+                        action: {},
+                        includeArrow: false,
+                        imageView: Image(systemName: "chart.xyaxis.line")
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 30),
+                        label: NSLocalizedString("Statistics", comment: "Statistics settings button text"),
+                        descriptiveText: NSLocalizedString("Glucose overview, ambulatory glucose profile and daily insulin", comment: "Statistics settings descriptive text")
+                    )
+                    .accessibilityIdentifier("settingsViewStatistics")
+                }
+                NavigationLink(destination: CurrentSetupView(viewModel: CurrentSetupViewModel(
+                    selected: setupChange,
+                    loadHistory: { [viewModel] in try await viewModel.setupHistory?() ?? SetupHistory(settings: [], experiments: []) },
+                    glucoseStore: glucoseStore,
+                    insulinDeliveryHistory: viewModel.insulinDeliveryHistory,
+                    outcomesPackageBuilder: viewModel.outcomesPackageBuilder
+                ))) {
+                    LargeButton(
+                        action: {},
+                        includeArrow: false,
+                        imageView: Image(systemName: "clock.arrow.circlepath")
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 30),
+                        label: NSLocalizedString("Current Setup", comment: "Current setup settings button text"),
+                        descriptiveText: currentSetupDescriptiveText
+                    )
+                    .accessibilityIdentifier("settingsViewCurrentSetup")
+                }
+                .task {
+                    setupChange = try? await viewModel.setupHistory?().latest
+                }
+            }
+        }
+    }
+
+    private var currentSetupDescriptiveText: String {
+        guard let setupChange else {
+            return NSLocalizedString("How long your settings have been unchanged", comment: "Current setup settings descriptive text before the setup is known")
+        }
+        guard let item = setupChange.items.first else {
+            return setupChange.durationDescription
+        }
+        let changed = setupChange.isInitialSetup ? setupChange.itemsDescription : setupChange.items.count > 1
+            ? String(format: NSLocalizedString("%@ and more", comment: "Several settings changed together (1: the first one)"), item.title)
+            : item.title
+        return String(format: NSLocalizedString("%1$@ · Last change: %2$@", comment: "Current setup settings descriptive text (1: time since the last change, 2: what changed)"), setupChange.durationDescription, changed)
+    }
+
+    private func healthKitSharingStatus(for type: HKObjectType) -> HKAuthorizationStatus {
+        viewModel.deviceManager?.healthKitSharingStatus(for: type) ?? .notDetermined
+    }
+
+    @ViewBuilder
+    private var healthAccessWarning: some View {
+        let denied = healthKitSharingStatus(for: HealthKitSampleStore.glucoseType) == .sharingDenied
+            || healthKitSharingStatus(for: HealthKitSampleStore.insulinQuantityType) == .sharingDenied
+        if denied {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundColor(.critical)
+                .accessibilityIdentifier("settingsViewHealthAccessWarning")
+        }
+    }
+
+    private var healthAccessSection: some View {
+        Section {
+            NavigationLink(destination: HealthAccessView(
+                glucoseSharingStatus: { healthKitSharingStatus(for: HealthKitSampleStore.glucoseType) },
+                insulinSharingStatus: { healthKitSharingStatus(for: HealthKitSampleStore.insulinQuantityType) },
+                carbSharingStatus: { healthKitSharingStatus(for: HealthKitSampleStore.carbType) },
+                exerciseDataSharing: viewModel.exerciseDataSharing
+            )) {
+                LargeButton(
+                    action: {},
+                    includeArrow: false,
+                    imageView: Image(systemName: "heart.fill")
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 30),
+                    secondaryImageView: healthAccessWarning,
+                    label: NSLocalizedString("Apple Health", comment: "Apple Health settings button text"),
+                    descriptiveText: NSLocalizedString("Glucose, Insulin, and Carb Data Access", comment: "Apple Health settings descriptive text")
+                )
+                .accessibilityIdentifier("settingsViewHealthAccess")
             }
         }
     }
@@ -254,8 +441,6 @@ extension SettingsView {
             mode: .settings,
             viewModel: TherapySettingsViewModel(
                 therapySettings: viewModel.therapySettings(),
-                sensitivityOverridesEnabled: FeatureFlags.sensitivityOverridesEnabled,
-                adultChildInsulinModelSelectionEnabled: FeatureFlags.adultChildInsulinModelSelectionEnabled,
                 delegate: viewModel.therapySettingsViewModelDelegate
             )
         )
@@ -269,14 +454,15 @@ extension SettingsView {
         .environment(\.insulinTintColor, self.insulinTintColor)
     }
 
-    private var configurationSection: some View {
-        Section(header: SectionHeader(label: NSLocalizedString("Configuration", comment: "The title of the Configuration section in settings"))) {
+    private var therapySection: some View {
+        Section {
             NavigationLink(destination: therapySettingsView) {
-                LargeButton(action: { },
+                LargeButton(action: {},
                             includeArrow: false,
                             imageView: Image("Therapy Icon"),
                             label: NSLocalizedString("Therapy Settings", comment: "Title text for button to Therapy Settings"),
                             descriptiveText: NSLocalizedString("Diabetes Treatment", comment: "Descriptive text for Therapy Settings"))
+                .accessibilityIdentifier("button_TherapySettings")
             }
 
             ForEach(pluginMenuItems.filter {$0.section == .configuration}) { item in
@@ -289,6 +475,18 @@ extension SettingsView {
         }
     }
 
+    private var presetsSection: some View {
+        Section {
+            LargeButton(
+                action: { sheet = .presets },
+                includeArrow: true,
+                imageView: Image("Presets Icon"),
+                label: NSLocalizedString("Presets", comment: "Title text for button to Preset Settings"),
+                descriptiveText: NSLocalizedString("Temporary Settings Adjustments", comment: "Descriptive text for Preset Settings")
+            ).accessibilityIdentifier("button_Presets")
+        }
+    }
+
     private var pluginMenuItems: [PluginMenuItem<some View>] {
         self.viewModel.availableSupports.flatMap { plugin in
             plugin.configurationMenuItems().enumerated().map { index, item in
@@ -298,9 +496,12 @@ extension SettingsView {
     }
 
     private var deviceSettingsSection: some View {
-        Section {
+        Section(header: SectionHeader(label: NSLocalizedString("Devices", comment: ""))) {
             pumpSection
+                .accessibilityIdentifier("settingsViewInsulinPump")
+            
             cgmSection
+                .accessibilityIdentifier("settingsViewCGM")
         }
     }
     
@@ -313,29 +514,14 @@ extension SettingsView {
                         label: viewModel.pumpManagerSettingsViewModel.name(),
                         descriptiveText: NSLocalizedString("Insulin Pump", comment: "Descriptive text for Insulin Pump"))
         } else if viewModel.isOnboardingComplete {
-            LargeButton(action: { actionSheet = .pumpPicker },
+            LargeButton(action: { pluginPicker = .pumpPicker },
                         includeArrow: false,
                         imageView: plusImage,
                         label: NSLocalizedString("Add Pump", comment: "Title text for button to add pump device"),
                         descriptiveText: NSLocalizedString("Tap here to set up a pump", comment: "Descriptive text for button to add pump device"))
-            .background(
-                PluginPopover(
-                    isPresented: actionSheetBinding(for: .pumpPicker),
-                    title: NSLocalizedString("Add Pump", comment: "The title of the pump chooser in settings"),
-                    actions: pumpChoices
-                )
-            )
         }
     }
 
-    private var pumpChoices: [PluginPopover.Action] {
-        viewModel.pumpManagerSettingsViewModel.availableDevices.map { availableDevice in
-            .init(title: availableDevice.localizedTitle) {
-                self.viewModel.pumpManagerSettingsViewModel.didTapAdd(availableDevice)
-            }
-        }
-    }
-    
     @ViewBuilder
     private var cgmSection: some View {
         if viewModel.cgmManagerSettingsViewModel.isSetUp() {
@@ -345,18 +531,11 @@ extension SettingsView {
                         label: viewModel.cgmManagerSettingsViewModel.name(),
                         descriptiveText: NSLocalizedString("Continuous Glucose Monitor", comment: "Descriptive text for Continuous Glucose Monitor"))
         } else {
-            LargeButton(action: { actionSheet = .cgmPicker },
+            LargeButton(action: { pluginPicker = .cgmPicker },
                         includeArrow: false,
                         imageView: plusImage,
                         label: NSLocalizedString("Add CGM", comment: "Title text for button to add CGM device"),
                         descriptiveText: NSLocalizedString("Tap here to set up a CGM", comment: "Descriptive text for button to add CGM device"))
-            .background(
-                PluginPopover(
-                    isPresented: actionSheetBinding(for: .cgmPicker),
-                    title: NSLocalizedString("Add CGM", comment: "The title of the CGM chooser in settings"),
-                    actions: cgmChoices
-                )
-            )
         }
     }
     
@@ -365,21 +544,53 @@ extension SettingsView {
             LargeButton(action: { sheet = .favoriteFoods },
                         includeArrow: true,
                         imageView: Image("Favorite Foods Icon").renderingMode(.template).foregroundColor(carbTintColor),
-                        label: NSLocalizedString("Favorite Foods", comment: "Label for Favorite Foods icon in Settings"),
-                        descriptiveText: NSLocalizedString("Simplify Carb Entry", comment: "Subheading for Favorite Foods in Settings"))
+                        label: "Favorite Foods",
+                        descriptiveText: "Simplify Carb Entry")
         }
     }
     
-    private var cgmChoices: [PluginPopover.Action] {
-        viewModel.cgmManagerSettingsViewModel.availableDevices
-            .sorted(by: {$0.localizedTitle < $1.localizedTitle})
-            .map { availableDevice in
-                .init(title: availableDevice.localizedTitle) {
-                    self.viewModel.cgmManagerSettingsViewModel.didTapAdd(availableDevice)
-                }
-            }
+    @ViewBuilder
+    private func pluginPickerView(for picker: Destination.PluginPicker) -> some View {
+        switch picker {
+        case .pumpPicker:
+            PluginPickerView(
+                pluginType: .pump,
+                items: viewModel.pumpManagerSettingsViewModel.availableDevices.map { PluginPickerView.Item($0) },
+                onSelect: { item in
+                    if let device = viewModel.pumpManagerSettingsViewModel.availableDevices.first(where: { $0.identifier == item.id }) {
+                        pluginSelection = { viewModel.pumpManagerSettingsViewModel.didTapAdd(device) }
+                    }
+                    pluginPicker = nil
+                },
+                onCancel: { pluginPicker = nil }
+            )
+        case .cgmPicker:
+            PluginPickerView(
+                pluginType: .cgm,
+                items: viewModel.cgmManagerSettingsViewModel.availableDevices.map { PluginPickerView.Item($0) },
+                onSelect: { item in
+                    if let device = viewModel.cgmManagerSettingsViewModel.availableDevices.first(where: { $0.identifier == item.id }) {
+                        pluginSelection = { viewModel.cgmManagerSettingsViewModel.didTapAdd(device) }
+                    }
+                    pluginPicker = nil
+                },
+                onCancel: { pluginPicker = nil }
+            )
+        case .servicePicker:
+            PluginPickerView(
+                pluginType: .service,
+                items: viewModel.servicesViewModel.inactiveServices().map { PluginPickerView.Item($0) },
+                onSelect: { item in
+                    if let service = viewModel.servicesViewModel.inactiveServices().first(where: { $0.identifier == item.id }) {
+                        pluginSelection = { viewModel.servicesViewModel.didTapAddService(service) }
+                    }
+                    pluginPicker = nil
+                },
+                onCancel: { pluginPicker = nil }
+            )
+        }
     }
-    
+
     private var servicesSection: some View {
         Section(header: SectionHeader(label: NSLocalizedString("Services", comment: "The title of the services section in settings"))) {
             ForEach(viewModel.servicesViewModel.activeServices().indices, id: \.self) { index in
@@ -390,39 +601,13 @@ extension SettingsView {
                             descriptiveText: "")
             }
             if viewModel.servicesViewModel.inactiveServices().count > 0 {
-                LargeButton(action: { actionSheet = .servicePicker },
+                LargeButton(action: { pluginPicker = .servicePicker },
                             includeArrow: false,
                             imageView: plusImage,
                             label: NSLocalizedString("Add Service", comment: "The title of the add service button in settings"),
                             descriptiveText: NSLocalizedString("Tap here to set up a Service", comment: "The descriptive text of the add service button in settings"))
-                .background(
-                    PluginPopover(
-                        isPresented: actionSheetBinding(for: .servicePicker),
-                        title: NSLocalizedString("Add Service", comment: "The title of the add service action sheet in settings"),
-                        actions: serviceChoices
-                    )
-                )
             }
         }
-    }
-
-    private var serviceChoices: [PluginPopover.Action] {
-        viewModel.servicesViewModel.inactiveServices().map { availableService in
-            .init(title: availableService.localizedTitle) {
-                self.viewModel.servicesViewModel.didTapAddService(availableService)
-            }
-        }
-    }
-    
-    private func actionSheetBinding(for destination: Destination.ActionSheet) -> Binding<Bool> {
-        Binding(
-            get: { actionSheet == destination },
-            set: { isPresented in
-                if !isPresented && actionSheet == destination {
-                    actionSheet = nil
-                }
-            }
-        )
     }
 
     private var deleteDataSection: some View {
@@ -445,6 +630,17 @@ extension SettingsView {
                     }
                 }
             }
+            if viewModel.cgmManagerSettingsViewModel.isTestingDevice,
+               viewModel.pumpManagerSettingsViewModel.isTestingDevice
+            {
+                Button(action: { alert = .deleteAllTestingData }) {
+                    HStack {
+                        Spacer()
+                        Text("Delete All Testing Data").accentColor(.destructive)
+                        Spacer()
+                    }
+                }
+            }
         }
     }
     
@@ -457,21 +653,50 @@ extension SettingsView {
     
     private var supportSection: some View {
         Section(header: SectionHeader(label: NSLocalizedString("Support", comment: "The title of the support section in settings"))) {
-            Button(action: {
-                self.viewModel.didTapIssueReport()
-            }) {
-                Text("Issue Report", comment: "The title text for the issue report menu item")
-            }
-
             ForEach(pluginMenuItems.filter( { $0.section == .support })) {
                 $0.view
             }
 
-            NavigationLink(destination: CriticalEventLogExportView(viewModel: viewModel.criticalEventLogExportViewModel)) {
-                Text(NSLocalizedString("Export Critical Event Logs", comment: "The title of the export critical event logs in support"))
+            supportInfoRow(NSLocalizedString("Version", comment: "Label for the app version row in the Support section"), value: Text(localizedAppNameAndVersion))
+
+            if let branch = BuildDetails.default.workspaceGitBranch ?? BuildDetails.default.gitBranch {
+                supportInfoRow(NSLocalizedString("Branch", comment: "Label for the git branch row in the Support section"), value: Text(branch))
             }
+
+            if let revision = BuildDetails.default.workspaceGitRevision ?? BuildDetails.default.gitRevision {
+                supportInfoRow(NSLocalizedString("Revision", comment: "Label for the git revision row in the Support section"), value: Text(revision))
+            }
+
+            if !BuildDetails.default.customizations.isEmpty {
+                supportInfoRow(NSLocalizedString("Customizations", comment: "Label for the build customizations row in the Support section"), value: Text(BuildDetails.default.customizations.joined(separator: ", ")))
+            }
+
+            supportInfoRow(NSLocalizedString("Launched", comment: "Label for the app launch time row in the Support section"), value: Text(Self.launchDate.formatted(date: .abbreviated, time: .shortened)))
+
+            supportInfoRow(NSLocalizedString("Running For", comment: "Label for the time since app launch row in the Support section"), value: Text(Self.launchDate, style: .relative))
         }
     }
+
+    private func supportInfoRow(_ label: String, value: Text) -> some View {
+        HStack {
+            Text(label)
+            Spacer()
+            value
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+
+    private static let launchDate: Date = {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.size
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0 else {
+            return Date()
+        }
+        let start = info.kp_proc.p_un.__p_starttime
+        return Date(timeIntervalSince1970: TimeInterval(start.tv_sec) + TimeInterval(start.tv_usec) / 1_000_000)
+    }()
     
     /*
      DIY loop specific component to show users the amount of time remaining on their build before a rebuild is necessary.
@@ -557,7 +782,9 @@ extension SettingsView {
     private func serviceImage(uiImage: UIImage?) -> some View {
         deviceImage(uiImage: uiImage)
     }
-}
+}  // end extension SettingsView
+
+// MARK: - LargeButton
 
 fileprivate struct LargeButton<Content: View, SecondaryContent: View>: View {
     
@@ -622,72 +849,6 @@ fileprivate struct LargeButton<Content: View, SecondaryContent: View>: View {
     }
 }
 
-struct PluginPopover: UIViewControllerRepresentable {
-    struct Action {
-        let title: String
-        let handler: () -> Void
-    }
-
-    @Binding var isPresented: Bool
-    let title: String
-    let actions: [Action]
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeUIViewController(context: Context) -> UIViewController {
-        UIViewController()
-    }
-
-    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
-        let coordinator = context.coordinator
-
-        if !isPresented {
-            coordinator.didPresent = false
-            return
-        }
-
-        guard !coordinator.didPresent else { return }
-        guard uiViewController.presentedViewController == nil else { return }
-
-        coordinator.didPresent = true
-        coordinator.onDismiss = { self.isPresented = false }
-
-        let alert = UIAlertController(title: title, message: nil, preferredStyle: .actionSheet)
-        for action in actions {
-            alert.addAction(UIAlertAction(title: action.title, style: .default) { _ in
-                self.isPresented = false
-                action.handler()
-            })
-        }
-
-        alert.addAction(UIAlertAction(
-            title: NSLocalizedString("Cancel", comment: "The title of the cancel action in an action sheet"),
-            style: .destructive
-        ) { _ in
-            self.isPresented = false
-        })
-
-        if let popover = alert.popoverPresentationController {
-            popover.sourceView = uiViewController.view
-            popover.sourceRect = uiViewController.view.bounds
-            popover.delegate = coordinator
-        }
-
-        uiViewController.present(alert, animated: true)
-    }
-
-    final class Coordinator: NSObject, UIPopoverPresentationControllerDelegate {
-        var didPresent = false
-        var onDismiss: (() -> Void)?
-
-        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-            onDismiss?()
-        }
-    }
-}
-
 public struct SettingsView_Previews: PreviewProvider {
         
     public static var previews: some View {
@@ -705,6 +866,59 @@ public struct SettingsView_Previews: PreviewProvider {
                 .previewDevice(PreviewDevice(rawValue: "iPhone 11 Pro Max"))
                 .previewDisplayName("11 Pro dark")
                 .environmentObject(displayGlucosePreference)
+        }
+    }
+}
+
+enum DisplayPreference {
+    static let nowLine = "DisplayNowLine"
+    static let fixedGlucoseScale = "DisplayFixedGlucoseScale"
+    static let historyHours = "DisplayHistoryHours"
+}
+
+struct DisplaySettingsView: View {
+    @AppStorage(DisplayPreference.nowLine) private var nowLine = false
+    @AppStorage(DisplayPreference.fixedGlucoseScale) private var fixedGlucoseScale = false
+    @AppStorage(DisplayPreference.historyHours) private var historyHours = 0
+    @EnvironmentObject private var displayGlucosePreference: DisplayGlucosePreference
+
+    private var fixedScaleRange: String {
+        let values = GlucoseChart.fixedScaleAxisValues(for: displayGlucosePreference.unit)
+        let formatter = displayGlucosePreference.formatter.numberFormatter
+        return "\(formatter.string(from: values.first! as NSNumber) ?? "")–\(formatter.string(from: values.last! as NSNumber) ?? "")"
+    }
+
+    var body: some View {
+        List {
+            Section(footer: Text("A vertical line marking the current time on each chart.")) {
+                Toggle("Now Line", isOn: $nowLine)
+            }
+            Section(header: Text("Glucose Scale"), footer: Text("Fixed keeps the glucose chart at \(fixedScaleRange) \(displayGlucosePreference.unit.localizedShortUnitString) so every glance uses the same scale. Auto zooms to fit recent and forecast glucose.")) {
+                Picker("Glucose Scale", selection: $fixedGlucoseScale) {
+                    Text("Auto").tag(false)
+                    Text("Fixed \(fixedScaleRange)").tag(true)
+                }
+                .pickerStyle(.segmented)
+            }
+            Section(header: Text("Time Window"), footer: Text("The full forecast covers your insulin action time.")) {
+                Picker("Time Window", selection: $historyHours) {
+                    timeWindowRow("Full Forecast", detail: "As much history as fits").tag(0)
+                    timeWindowRow("3 Hours", detail: "3 h back, 3 h ahead").tag(3)
+                    timeWindowRow("6 Hours", detail: "6 h back, full forecast").tag(6)
+                    timeWindowRow("12 Hours", detail: "12 h back, full forecast").tag(12)
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            }
+        }
+        .insetGroupedListStyle()
+        .navigationTitle("Display")
+    }
+
+    private func timeWindowRow(_ title: LocalizedStringKey, detail: LocalizedStringKey) -> some View {
+        VStack(alignment: .leading) {
+            Text(title)
+            Text(detail).font(.footnote).foregroundColor(.secondary)
         }
     }
 }
