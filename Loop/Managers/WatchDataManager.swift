@@ -300,6 +300,9 @@ final class WatchDataManager: NSObject {
         context.reservoirLevel = pumpStatus?.reservoirLevel
         context.loopLastRunDate = loopDataManager.lastLoopCompleted
         context.cob = carbsOnBoard?.quantity.doubleValue(for: .gram)
+        if let recentCarbEntries = try? await carbStore.getCarbEntries(start: Date(timeIntervalSinceNow: -TimeInterval.hours(6))) {
+            context.lastCarbEntryDate = recentCarbEntries.map(\.startDate).max()
+        }
 
         if let glucoseDisplay = self.deviceManager.glucoseDisplay(for: glucose) {
             context.glucoseTrend = glucoseDisplay.trendType

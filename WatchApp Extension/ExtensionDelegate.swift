@@ -118,6 +118,7 @@ class ExtensionDelegate: NSObject, WKApplicationDelegate {
 
         updateGlucoseWidget(force: true)
         scheduleWidgetBackgroundRefresh()
+        EatingDetector.shared.applicationDidBecomeActive(loopManager: loopManager)
     }
 
     func applicationWillResignActive() {
@@ -243,6 +244,9 @@ class ExtensionDelegate: NSObject, WKApplicationDelegate {
             guard !completed else { return }
             completed = true
             self?.updateGlucoseWidget()
+            if let self {
+                EatingDetector.shared.update(loopManager: self.loopManager)
+            }
             task.setTaskCompletedWithSnapshot(false)
         }
         task.expirationHandler = {
@@ -367,6 +371,7 @@ class ExtensionDelegate: NSObject, WKApplicationDelegate {
         }
 
         updateGlucoseWidget()
+        EatingDetector.shared.update(loopManager: loopManager)
     }
 }
 

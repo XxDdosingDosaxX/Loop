@@ -53,6 +53,8 @@ public final class WatchContext: RawRepresentable {
     public var potentialCarbEntry: NewCarbEntry?
 
     public var cob: Double?
+    /// When the newest carb entry of the last few hours was eaten, so the watch knows a meal was logged.
+    public var lastCarbEntryDate: Date?
     public var iob: Double?
     public var reservoirLevel: ReservoirLevel?
     public var reservoirPercentage: Double?
@@ -180,6 +182,7 @@ public final class WatchContext: RawRepresentable {
             potentialCarbEntry = NewCarbEntry(rawValue: rawPotentialCarbEntry)
         }
         cob = rawValue["cob"] as? Double
+        lastCarbEntryDate = rawValue["lce"] as? Date
 
         cgmManagerState = rawValue["cgmManagerState"] as? CGMManager.RawStateValue
         cgmConfiguration = rawValue["cgmConfiguration"] as? SharedDeviceConfiguration.RawValue
@@ -206,6 +209,7 @@ public final class WatchContext: RawRepresentable {
         raw["cgmConfiguration"] = cgmConfiguration
 
         raw["cob"] = cob
+        raw["lce"] = lastCarbEntryDate
 
         let unit = displayGlucoseUnit ?? .milligramsPerDeciliter
         raw["gu"] = displayGlucoseUnit?.unitString
