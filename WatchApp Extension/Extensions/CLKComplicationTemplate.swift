@@ -127,7 +127,7 @@ extension CLKComplicationTemplate {
 
         switch family {
         case .modularSmall:
-            let dateAndTime = CLKTextProvider(byJoining: [dateText, timeText], separator: " | ")
+            let dateAndTime = CLKTextProvider(format: "%@ | %@", dateText, timeText)
             let template = CLKComplicationTemplateModularSmallStackText(line1TextProvider: glucoseAndTrendText, line2TextProvider: dateAndTime)
             template.highlightLine2 = true
             return template
@@ -159,7 +159,7 @@ extension CLKComplicationTemplate {
             )))
         case .graphicCorner:
             if #available(watchOSApplicationExtension 5.0, *) {
-                let dateAndTime = CLKTextProvider(byJoining: [dateText, timeText], separator: " | ")
+                let dateAndTime = CLKTextProvider(format: "%@ | %@", dateText, timeText)
                 return CLKComplicationTemplateGraphicCornerStackText(innerTextProvider: dateAndTime, outerTextProvider: glucoseAndTrendText)
             } else {
                 return nil
@@ -192,7 +192,7 @@ extension CLKComplicationTemplate {
                 else {
                     fatalError("\(#function) invoked with .graphicCircular must return a subclass of CLKComplicationTemplateGraphicCircular")
                 }
-                let dateAndTime = CLKTextProvider(byJoining: [dateText, timeText], separator: " | ")
+                let dateAndTime = CLKTextProvider(format: "%@ | %@", dateText, timeText)
                 return CLKComplicationTemplateGraphicBezelCircularText(circularTemplate: circularTemplate, textProvider: dateAndTime)
             } else {
                 return nil
@@ -200,7 +200,7 @@ extension CLKComplicationTemplate {
         case .graphicRectangular:
             if #available(watchOSApplicationExtension 5.0, *) {
                 return CLKComplicationTemplateGraphicRectangularLargeImage(
-                    textProvider: CLKTextProvider(byJoining: [glucoseAndTrendText, dateText, timeText], separator: " | "),
+                    textProvider: CLKTextProvider(format: "%@ | %@ | %@", glucoseAndTrendText, dateText, timeText),
                     imageProvider: CLKFullColorImageProvider(fullColorImage: makeChart() ?? UIImage())
                 )
             } else {
