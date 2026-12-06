@@ -148,6 +148,8 @@ struct CornerView: View {
         Text(entry.glucose + entry.trend)
             .font(.system(size: 16, weight: .bold, design: .rounded))
             .foregroundColor(entry.isStale ? .gray : .white)
+            // Bend the reading along the bezel like the label, so the corner doesn't clip it.
+            .widgetCurvesContent()
             .widgetLabel {
                 AgeText(glucoseDate: entry.glucoseDate)
             }
